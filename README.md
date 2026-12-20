@@ -139,6 +139,27 @@ Smoke test against a running instance:
 ./scripts/smoke.sh http://127.0.0.1:8080 <identity_hex> [key_id] [dpns_name]
 ```
 
+## End-to-end test on testnet
+
+`scripts/e2e-testnet.sh` runs the whole flow against Dash testnet: throwaway key material, a
+faucet-funded identity registration, a minimal contract registration (both via the `registrar/`
+tooling crate), then a local verifier instance and HTTP assertions on the read paths — 200 for
+identity, key, budget and document queries on the fresh contract (a proved-empty list), 404 for a
+missing contract, an unknown document type and a missing identity.
+
+```bash
+./scripts/e2e-testnet.sh                       # fresh throwaway identity
+./scripts/e2e-testnet.sh --keys path/keys.env  # reuse an already-funded identity
+```
+
+The faucet step is manual: the script prints the asset-lock public key to fund, waits for you to
+save the faucet's JSON response as `.e2e/proof.json`, then continues on its own. Reruns reuse
+`.e2e/keys.env`; when that file already holds a registered identity, the faucet and registration
+steps are skipped and only the contract plus assertions run again. Key material stays
+in `.e2e/` (gitignored, mode 700) — testnet throwaways only; delete the directory when done. The
+script writes on-chain and needs outbound testnet access, so it never runs in CI. Each full run
+registers one new throwaway contract; fixtures are harmless on testnet and cannot be deleted.
+
 ## Docker
 
 CI publishes `ghcr.io/lumeweb/dash-identity-verifier`: pushes to `develop` get `latest` plus an
