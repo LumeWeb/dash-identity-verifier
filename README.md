@@ -1,0 +1,156 @@
+# dash-identity-verifier
+
+Stateless REST facade that verifies Dash Platform identities, public keys, signing budgets and
+DPNS names using the official Rust SDK (`dash-sdk`, pinned to tag `v5.1.2`) with a
+**proof-enabled trusted-quorum light client**.
+
+- No database, no persistent volumes, no secrets, no wallet keys.
+- Outbound HTTPS/gRPC only — no public inbound port; intended to run inside an isolated internal
+  network.
+- Fails closed: if the Platform or quorum is unreachable, or a proof fails verification, the API
+  returns an error with a stable machine-readable reason code. Unproved data is never served for
+  authentication purposes.
+- Identity/key/budget reads are fresh on every call (never cached). Only quorum keys are cached,
+  inside the SDK's trusted context provider.
+
+## Endpoints
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/healthz` | Liveness probe (does not prove Platform reachability) |
+| GET | `/v1/identities/{identity_id}?network=mainnet\|testnet` | Identity exists + revision |
+| GET | `/v1/identities/{identity_id}/keys/{key_id}?network=...` | Key purpose, security level, type, read-only, disabled/expires-at, total budget, contract bounds, **public_key** (hex of key material; for ECDSA_SECP256K1 the 33-byte compressed pubkey — compare against a recovered signer pubkey) |
+| GET | `/v1/identities/{identity_id}/keys/{key_id}/budget?network=...` | Remaining signing budget (Drive proof query); `null` = no budget / unknown key |
+| GET | `/v1/names/{name}?network=...` | DPNS name → owner identity id |
+| GET | `/v1/contracts/{contract_id}/documents?document_type=...&filter=...&limit=...&network=...` | Generic proof-enabled document query against any contract (see below); empty list = proved absence |
+
+`network` is optional (case-insensitive `mainnet` / `testnet`) and defaults to `DASH_NETWORK`. Identifier path params accept hex, base58 or base64 (`from_string_unknown_encoding`, hex tried first); **responses always use lowercase hex** — consumers normalize. There is no per-network allowlist beyond the configured endpoint list and HTTPS-enforced quorum URLs; invalid values → 400 `invalid_network`.
+
+### `remaining_budget` null semantics
+
+The underlying Drive query returns one entry per requested key: `Some(credits)` if budgeted, `None`
+if unbudgeted **or** unknown — it cannot distinguish the two, so we do not fake a third state.
+Rule for budgeted keys (e.g. AUTHENTICATION/HIGH v1 keys): if `KeyDto.total_budget` is present and
+`BudgetDto.remaining_budget` is `null`, treat as unverifiable → **fail closed (reject)**. If
+`total_budget` is absent, rule 8 does not apply (`null` is fine). `remaining_budget > 0` required
+when budgeted.
+
+### `contract_bounds` shape
+
+Always present on every key response; `null` when the key is unbounded. Otherwise a **single object**
+(a key carries at most one bound — never an array), with ids normalized to lowercase hex:
+
+```json
+{"$type": "singleContract", "id": "<32-byte id hex>"}
+{"$type": "documentType",   "id": "<hex>", "documentTypeName": "<string>"}
+{"$type": "contractGroup",  "id": "<hex>"}
+```
+
+(`$type` keeps Platform's own tag convention; the inner `id` is hex here, not the bs58 that
+Platform serde would emit.) Pinned by unit test `contract_bounds_json_shape_is_pinned`.
+
+### Timestamp units
+
+`disabled_at` / `expires_at` are **Unix milliseconds** (Platform `TimestampMillis` convention).
+`expires_at` is only non-null on protocol-v1 keys; v0 keys always return `null`. A non-null
+`disabled_at` means the key is disabled — fail closed.
+
+### Generic document queries
+
+`GET /v1/contracts/{contract_id}/documents` — a proof-enabled document query against **any** data
+contract. Generic by design: no app-specific surface lives here; the caller
+supplies everything (contract id, document type, filters, limit).
+
+Query parameters:
+
+| Param | Required | Meaning |
+|---|---|---|
+| `document_type` | yes | Document type name (e.g. `loginKeyResponse`). Unknown → 404 `not_found`. |
+| `filter` | no | Flat JSON object of ANDed equality conditions. Values: strings → text, integers → i64/u64, floats, booleans, and `{"$base64": "..."}` → raw bytes (for byteArray schema fields, e.g. an App Connect request hash). Malformed → 400 `invalid_request`. |
+| `limit` | no | 1..=100, default 20. Out of range / non-numeric → 400 `invalid_request`. |
+| `network` | no | As elsewhere; defaults to `DASH_NETWORK`. |
+
+Response:
+
+```json
+{
+  "contract_id": "<hex>",
+  "document_type": "loginKeyResponse",
+  "documents": [
+    {"id": "<hex>", "owner_id": "<hex>", "data": { "...properties verbatim..." }}
+  ],
+  "truncated": false
+}
+```
+
+- `data` encoding (our rules, pinned by tests): byte arrays → standard base64 strings;
+  identifiers → lowercase hex; everything else natural JSON. Unmappable values fail closed
+  (500), never mangled.
+- Sorted by `owner_id` ascending (hex compares in byte order) — deterministic across calls.
+- Empty result = **200 with an empty list** (proved absence), never 404. Only a missing contract
+  or unknown document type is 404.
+- `truncated: true` means the result reached `limit` and more matches may exist — never treat it
+  as complete. Cursor pagination is not in v1; realistic polling workloads fit one page.
+- Without a filter, results are the first `limit` documents in Platform's natural order (fine for
+  polling small contracts; not a stable full scan).
+
+### Trust boundary (v1)
+
+No inbound auth: the service listens only inside an isolated internal Docker network (no published
+ports), and serves only public chain state with proof-enabled responses. Response authenticity
+depends on that network boundary; if untrusted workloads ever share it, add a shared-secret header
+or mTLS before v2.
+
+## Error contract
+
+Every non-success response body is `{ "error": { "code", "message } }` with codes:
+
+- `invalid_identifier` / `invalid_network` → 400
+- `invalid_request` → 400 (malformed query parameters; added with the documents endpoint — additive,
+  the original seven codes are unchanged)
+- `not_found` → 404
+- `platform_unreachable` → 503 (retry later; never treat as valid)
+- `proof_verification_failed` → 422 (platform answered, but not trusted)
+- `request_timeout` → 504
+- `internal_error` → 500
+
+## Configuration (environment)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DASH_NETWORK` | `testnet` | Network used when `?network=` is omitted (`mainnet` \| `testnet`) |
+| `DASH_DAPI_ENDPOINTS` | *(empty)* | Comma-separated DAPI URIs; empty = SDK per-network defaults. Must be HTTPS for mainnet/testnet quorum trust |
+| `LISTEN_ADDR` | `0.0.0.0:8080` | Bind address (internal network only) |
+| `DASH_REQUEST_TIMEOUT_SECS` | `10` | Per-request bound on a single Platform read |
+| `RUST_LOG` | `info` | Tracing filter |
+
+Invalid configuration exits with code 2 at startup (fail fast).
+
+## Build & run
+
+```bash
+cargo build --release          # needs protoc on PATH
+cargo test                     # offline mock-client tests
+LISTEN_ADDR=127.0.0.1:8080 DASH_NETWORK=testnet cargo run
+```
+
+Smoke test against a running instance:
+
+```bash
+./scripts/smoke.sh http://127.0.0.1:8080 <identity_hex> [key_id] [dpns_name]
+```
+
+## Docker
+
+```bash
+docker build -t dash-identity-verifier:v1 .
+```
+
+The image is multi-stage, runs as a non-root user, and exposes only the internal HTTP port.
+Sizing target: 0.25–0.5 vCPU / 128–256 MB RAM / ~300–500 MB image. Example compose wiring lives
+in `deploy/docker-compose.example.yaml` (no published ports, no volumes).
+
+## Status
+
+v1 is verified against Dash **testnet** with live proof-enabled reads and a passing Docker healthcheck (`dash-identity-verifier:v1`, non-root).
+Mainnet endpoints were unreachable from the build environment; verify mainnet connectivity and reads before any mainnet deployment.

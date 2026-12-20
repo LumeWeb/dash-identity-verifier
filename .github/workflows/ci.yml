@@ -1,0 +1,38 @@
+name: ci
+
+on:
+  push:
+    branches: [develop]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      # Pinned v7: v4's init+fetch breaks on GitHub's late-2026 hash-algorithm
+      # negotiation changes (actions/checkout#1843). For PRs, check out the head
+      # SHA — it resolves through refs/pull/*/head even from forks; pushed branches
+      # fall back to github.ref.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      # tenderdash-proto's version parser requires protoc >= 25; the distro
+      # package (3.21.x) is too old — install upstream, as the Dockerfile does.
+      - name: Install protoc 25.3
+        run: |
+          curl -fsSL -o /tmp/protoc.zip \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v25.3/protoc-25.3-linux-x86_64.zip"
+          sudo unzip -oq /tmp/protoc.zip -d /opt/protoc
+          echo "/opt/protoc/bin" >> "$GITHUB_PATH"
+      - name: Format
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --all-targets
+      - name: Test
+        run: cargo test
