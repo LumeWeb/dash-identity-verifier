@@ -2,7 +2,7 @@
 
 Stateless REST facade that verifies Dash Platform identities, public keys, signing budgets and
 DPNS names using the official Rust SDK (`dash-sdk`, pinned to tag `v5.1.2`) with a
-**proof-enabled trusted-quorum light client**.
+proof-enabled trusted-quorum light client.
 
 - No database, no persistent volumes, no secrets, no wallet keys.
 - Outbound HTTPS/gRPC only — no public inbound port; intended to run inside an isolated internal
@@ -19,7 +19,7 @@ DPNS names using the official Rust SDK (`dash-sdk`, pinned to tag `v5.1.2`) with
 |---|---|---|
 | GET | `/healthz` | Liveness probe (does not prove Platform reachability) |
 | GET | `/v1/identities/{identity_id}?network=mainnet\|testnet` | Identity exists + revision |
-| GET | `/v1/identities/{identity_id}/keys/{key_id}?network=...` | Key purpose, security level, type, read-only, disabled/expires-at, total budget, contract bounds, **public_key** (hex of key material; for ECDSA_SECP256K1 the 33-byte compressed pubkey — compare against a recovered signer pubkey) |
+| GET | `/v1/identities/{identity_id}/keys/{key_id}?network=...` | Key purpose, security level, type, read-only, disabled/expires-at, total budget, contract bounds, public_key (hex of key material; for ECDSA_SECP256K1 the 33-byte compressed pubkey — compare against a recovered signer pubkey) |
 | GET | `/v1/identities/{identity_id}/keys/{key_id}/budget?network=...` | Remaining signing budget (Drive proof query); `null` = no budget / unknown key |
 | GET | `/v1/names/{name}?network=...` | DPNS name → owner identity id |
 | GET | `/v1/contracts/{contract_id}/documents?document_type=...&filter=...&limit=...&network=...` | Generic proof-enabled document query against any contract (see below); empty list = proved absence |
@@ -58,8 +58,8 @@ Platform serde would emit.) Pinned by unit test `contract_bounds_json_shape_is_p
 ### Generic document queries
 
 `GET /v1/contracts/{contract_id}/documents` — a proof-enabled document query against **any** data
-contract. Generic by design: no app-specific surface lives here; the caller
-supplies everything (contract id, document type, filters, limit).
+contract. The caller supplies everything (contract id, document type, filters, limit); nothing
+app-specific belongs here.
 
 Query parameters:
 
@@ -106,8 +106,7 @@ or mTLS before v2.
 Every non-success response body is `{ "error": { "code", "message } }` with codes:
 
 - `invalid_identifier` / `invalid_network` → 400
-- `invalid_request` → 400 (malformed query parameters; added with the documents endpoint — additive,
-  the original seven codes are unchanged)
+- `invalid_request` → 400 (malformed query parameters)
 - `not_found` → 404
 - `platform_unreachable` → 503 (retry later; never treat as valid)
 - `proof_verification_failed` → 422 (platform answered, but not trusted)
@@ -142,6 +141,15 @@ Smoke test against a running instance:
 
 ## Docker
 
+CI publishes `ghcr.io/lumeweb/dash-identity-verifier`: pushes to `develop` get `latest` plus an
+immutable `sha-<commit>` tag; `v*` tags publish the semver version and also move `latest`.
+
+```bash
+docker pull ghcr.io/lumeweb/dash-identity-verifier:latest
+```
+
+To build locally instead:
+
 ```bash
 docker build -t dash-identity-verifier:v1 .
 ```
@@ -152,5 +160,7 @@ in `deploy/docker-compose.example.yaml` (no published ports, no volumes).
 
 ## Status
 
-v1 is verified against Dash **testnet** with live proof-enabled reads and a passing Docker healthcheck (`dash-identity-verifier:v1`, non-root).
-Mainnet endpoints were unreachable from the build environment; verify mainnet connectivity and reads before any mainnet deployment.
+Verified on Dash testnet with live proof-enabled reads: identity lookups and contract document
+queries returned 200, and unknown contracts and document types returned 404. Mainnet was
+unreachable from the build environment and remains untested — verify connectivity and reads there
+before deploying to it.
