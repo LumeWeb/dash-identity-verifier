@@ -1,0 +1,30 @@
+# Example wiring for an isolated internal network. No published ports, no volumes, no secrets.
+services:
+  dash-identity-verifier:
+    build: ..
+    image: dash-identity-verifier:v1
+    restart: unless-stopped
+    environment:
+      DASH_NETWORK: mainnet
+      # Optional: operator-supplied DAPI endpoints (HTTPS required for trusted quorum).
+      # DASH_DAPI_ENDPOINTS: https://dapi.mainnet.dash.org:14000
+      LISTEN_ADDR: 0.0.0.0:8080
+      DASH_REQUEST_TIMEOUT_SECS: "10"
+      RUST_LOG: info
+    # Ephemeral logs only; no persistent volume.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+    networks:
+      - internal
+
+networks:
+  internal:
+    external: true

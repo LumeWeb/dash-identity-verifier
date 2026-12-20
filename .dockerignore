@@ -1,0 +1,6 @@
+# Build context hygiene: only Cargo.toml, Cargo.lock and src/ are COPYed by the Dockerfile.
+target/
+.git/
+docs/
+deploy/
+scripts/
