@@ -2,7 +2,7 @@
 services:
   dash-identity-verifier:
     build: ..
-    image: dash-identity-verifier:v1
+    image: ghcr.io/lumeweb/dash-identity-verifier:latest
     restart: unless-stopped
     environment:
       DASH_NETWORK: mainnet
