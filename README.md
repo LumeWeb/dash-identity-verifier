@@ -152,13 +152,17 @@ missing contract, an unknown document type and a missing identity.
 ./scripts/e2e-testnet.sh --keys path/keys.env  # reuse an already-funded identity
 ```
 
-The faucet step is manual: the script prints the asset-lock public key to fund, waits for you to
-save the faucet's JSON response as `.e2e/proof.json`, then continues on its own. Reruns reuse
-`.e2e/keys.env`; when that file already holds a registered identity, the faucet and registration
-steps are skipped and only the contract plus assertions run again. Key material stays
-in `.e2e/` (gitignored, mode 700) — testnet throwaways only; delete the directory when done. The
-script writes on-chain and needs outbound testnet access, so it never runs in CI. Each full run
-registers one new throwaway contract; fixtures are harmless on testnet and cannot be deleted.
+Funding is attempted headlessly first: `registrar/fund-identity` solves the faucet's cap.js
+proof-of-work captcha (a few seconds of hashing, no browser) and asks the faucet to lock credits
+to our own asset-lock key, writing `.e2e/proof.json`. If auto-funding fails (faucet rate limit —
+3 requests/hour per IP — or a backend without `/api/asset-lock-proof`), the script prints the
+manual instructions and waits for the proof file; `--manual-fund` skips straight to that step and
+`--faucet-url` points at another faucet. Reruns reuse `.e2e/keys.env`; when that file already
+holds a registered identity, the faucet and registration steps are skipped and only the contract
+plus assertions run again. Key material stays in `.e2e/` (gitignored, mode 700) — testnet
+throwaways only; delete the directory when done. The script writes on-chain and needs outbound
+testnet access, so it never runs in CI. Each full run registers one new throwaway contract;
+fixtures are harmless on testnet and cannot be deleted.
 
 ## Docker
 
