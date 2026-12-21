@@ -1,0 +1,39 @@
+[package]
+name = "dash-registrar"
+version = "0.1.0"
+edition = "2021"
+description = "Testnet fixture tooling for dash-identity-verifier end-to-end checks: throwaway key generation, faucet-funded identity registration, minimal contract registration."
+publish = false
+
+# Detached from the verifier package on purpose: this crate writes to Platform
+# (identity/contract registration), which the read-only service must never link
+# against. Its own lockfile keeps the verifier manifest untouched; scripts/
+# e2e-testnet.sh builds it with CARGO_TARGET_DIR pointed at the repo target so
+# dependency artifacts are shared with the service build.
+
+[workspace]
+
+[dependencies]
+dash-sdk = { git = "https://github.com/dashpay/platform", tag = "v5.1.2" }
+dpp = { git = "https://github.com/dashpay/platform", tag = "v5.1.2" }
+simple-signer = { git = "https://github.com/dashpay/platform", tag = "v5.1.2", features = ["state-transitions"] }
+rs-sdk-trusted-context-provider = { git = "https://github.com/dashpay/platform", tag = "v5.1.2" }
+rs-dapi-client = { git = "https://github.com/dashpay/platform", tag = "v5.1.2" }
+clap = { version = "4.5", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+serde_json = "1"
+rand = "0.8"
+hex = "0.4"
+secp256k1 = "0.30"
+
+[[bin]]
+name = "gen-keys"
+path = "src/bin/gen_keys.rs"
+
+[[bin]]
+name = "register-identity"
+path = "src/bin/register_identity.rs"
+
+[[bin]]
+name = "register-contract"
+path = "src/bin/register_contract.rs"

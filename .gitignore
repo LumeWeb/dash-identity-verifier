@@ -1,3 +1,5 @@
 /target
+registrar/target/
+.e2e/
 Cargo.lock.bak
 *.log

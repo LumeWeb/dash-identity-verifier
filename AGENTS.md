@@ -18,6 +18,8 @@ variant 2 that testnet emits, and reads fail with HTTP 422 `proof_verification_f
 | Format gate | `cargo fmt --check` | CI runs this first |
 | Lints | `cargo clippy --all-targets` | CI does not deny warnings; one known pre-existing enum-size lint in `src/sdk.rs` |
 | Tests | `cargo test` | Offline mock-client tests only — no network or DAPI access needed |
+| E2E fixtures | `cd registrar && cargo build` | Detached crate with its own lockfile; needs protoc >= 25; never part of the service build or image |
+| E2E vs testnet | `./scripts/e2e-testnet.sh` | Manual only — on-chain writes and a manual faucet step; never in CI |
 | Build | `cargo build --release` | Needs `protoc` >= 25 on PATH (distro 3.21.x breaks the tenderdash-proto parser); use upstream 25.3 as in the Dockerfile |
 | Image | `docker build -t dash-identity-verifier:v1 .` | Builder needs `clang` (rs-x11-hash build script) — both are installed in the Dockerfile |
 
@@ -36,6 +38,9 @@ exits with code 2 at startup.
 - `src/error.rs` — error envelope and reason codes
 - `src/config.rs` — environment parsing and fail-fast validation
 - `tests/mock_fetch.rs` — offline harness used by the suites
+- `registrar/` — detached testnet fixture tooling (gen-keys, register-identity, register-contract);
+  it writes to Platform and is deliberately never linked into the read-only service
+- `scripts/e2e-testnet.sh` — end-to-end flow: throwaway fixtures on testnet + HTTP assertions
 
 ## Invariants — preserve these
 
@@ -51,6 +56,8 @@ exits with code 2 at startup.
   SDK's trusted context provider).
 - Keep the surface generic: no app-specific or product-branded endpoints, system APIs, or
   per-app logic. Callers supply contract ids and document types.
+- The service binary never links or ships registrar code; fixture registration lives in a detached
+  crate with its own lockfile, and its scratch dir `.e2e/` (throwaway key material) is gitignored.
 - The v1 trust boundary is network isolation: no inbound auth, no published ports, no volumes,
   no secrets in deployment examples. Revisit auth before any shared-network deployment.
 - No cursor pagination in v1; document queries cap at `limit` <= 100 (default 20).
