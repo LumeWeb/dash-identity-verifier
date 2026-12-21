@@ -243,6 +243,7 @@ fi
 echo "== assertions"
 check_status "$BASE_URL/healthz" 200 "healthz"
 check_status "$BASE_URL/v1/identities/$IDENTITY_HEX" 200 "registered identity"
+check_status "$BASE_URL/v1/identities/$IDENTITY_HEX/keys" 200 "key list of the identity"
 check_status "$BASE_URL/v1/identities/$IDENTITY_HEX/keys/1" 200 "key 1 of the identity"
 check_status "$BASE_URL/v1/identities/$IDENTITY_HEX/keys/1/budget" 200 "key 1 budget"
 

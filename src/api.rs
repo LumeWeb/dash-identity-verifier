@@ -60,6 +60,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/v1/identities/{identity_id}", get(get_identity))
+        .route("/v1/identities/{identity_id}/keys", get(list_keys))
         .route("/v1/identities/{identity_id}/keys/{key_id}", get(get_key))
         .route(
             "/v1/identities/{identity_id}/keys/{key_id}/budget",
@@ -116,6 +117,18 @@ async fn get_key(
         .parse()
         .map_err(|_| VerifierError::InvalidIdentifier(format!("key id {key_id:?}")))?;
     let dto = bounded(&state, network, read::get_key(&sdk, &identity_id, key_id)).await?;
+    Ok(Json(dto))
+}
+
+/// Full key listing for an identity: ascending key id, disabled keys included, never paginated.
+async fn list_keys(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<NetworkQuery>,
+    Path(identity_id): Path<String>,
+) -> Result<Json<read::KeysDto>, VerifierError> {
+    let network = query.resolve(state.config.default_network)?;
+    let sdk = state.registry.get(network)?;
+    let dto = bounded(&state, network, read::list_keys(&sdk, &identity_id)).await?;
     Ok(Json(dto))
 }
 
