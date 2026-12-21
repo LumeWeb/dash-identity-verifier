@@ -1127,10 +1127,12 @@ dependencies = [
  "dpp",
  "hex",
  "rand 0.8.8",
+ "reqwest",
  "rs-dapi-client",
  "rs-sdk-trusted-context-provider",
  "secp256k1 0.30.0",
  "serde_json",
+ "sha2 0.10.9",
  "simple-signer",
  "tokio",
 ]

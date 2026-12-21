@@ -8,10 +8,12 @@
 # and missing identity).
 #
 # Never run this in CI: it needs outbound testnet access and performs on-chain
-# writes. The faucet step is manual — a human completes the faucet's
-# proof-of-work; the script waits for the proof file, then continues by itself.
-# Each full run registers one new throwaway contract on testnet (fixtures are
-# harmless there and cannot be deleted).
+# writes. Funding is attempted headlessly first — registrar/fund-identity
+# solves the faucet's cap.js proof-of-work captcha in a few seconds of hashing
+# and asks the faucet to lock credits to our own asset-lock key. If that fails
+# (rate limit, backend without /api/asset-lock-proof), the script falls back to
+# the manual step and waits for the proof file. Each full run registers one new
+# throwaway contract on testnet (fixtures are harmless there, not deletable).
 #
 # Usage:
 #   scripts/e2e-testnet.sh                        full flow, fresh keys
@@ -24,6 +26,8 @@
 #   --doc-type NAME    document type to query (default e2eProbe)
 #   --port N           local verifier port (default 18099)
 #   --fund-timeout S   seconds to wait for the faucet proof (default 900)
+#   --faucet-url URL   faucet base URL for headless auto-funding
+#   --manual-fund      skip headless auto-funding; wait for a manual proof
 #   --no-wait          don't wait for funding; print instructions and exit 3
 #   --keep-running     leave the local verifier running after assertions
 set -euo pipefail
@@ -36,6 +40,8 @@ CONTRACT_JSON="$REPO_ROOT/registrar/fixtures/e2e-contract.json"
 DOC_TYPE="e2eProbe"
 PORT=18099
 FUND_TIMEOUT=900
+FAUCET_URL="https://faucet.testnet.networks.dash.org"
+MANUAL_FUND=0
 NO_WAIT=0
 KEEP_RUNNING=0
 
@@ -48,6 +54,8 @@ while [[ $# -gt 0 ]]; do
     --doc-type) DOC_TYPE="$2"; shift 2 ;;
     --port) PORT="$2"; shift 2 ;;
     --fund-timeout) FUND_TIMEOUT="$2"; shift 2 ;;
+    --faucet-url) FAUCET_URL="${2:?--faucet-url needs a URL}"; shift 2 ;;
+    --manual-fund) MANUAL_FUND=1; shift ;;
     --no-wait) NO_WAIT=1; shift ;;
     --keep-running) KEEP_RUNNING=1; shift ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -127,31 +135,43 @@ else
     echo "== identity already registered: $IDENTITY_B58 (skipping faucet + register-identity)"
   else
     if ! proof_valid "$PROOF_FILE"; then
-      echo
-      echo "== funding step (manual) =================================================="
-      echo "Fund this asset-lock public key through a Dash testnet Platform faucet"
-      echo "(the InstantSend asset-lock flow; e.g. https://faucet.testnet.networks.dash.org/,"
-      echo "the same app is also served at https://faucet.dashhq.org/):"
-      echo "  $ASSET_LOCK_PUB"
-      echo "Save the faucet's JSON response — the object with keys \"assetLockProof\","
-      echo "\"txid\" and \"creditsAmount\" — to:"
-      echo "  $PROOF_FILE"
-      echo "The script picks the file up automatically and continues."
-      echo "=========================================================================="
-      echo
-      if [[ "$NO_WAIT" -eq 1 ]]; then
-        echo "Not waiting for funding (--no-wait); rerun after the faucet step." >&2
-        exit 3
+      AUTO_FUNDED=0
+      if [[ "$MANUAL_FUND" -eq 0 ]]; then
+        echo "== attempting headless faucet funding (cap.js proof-of-work)"
+        if "$BIN/fund-identity" --keys "$KEYFILE" --faucet-url "$FAUCET_URL" --out "$PROOF_FILE"; then
+          AUTO_FUNDED=1
+          echo "== faucet proof obtained automatically at $PROOF_FILE"
+        else
+          echo "auto-funding failed; falling back to the manual faucet step" >&2
+        fi
       fi
-      deadline=$((SECONDS + FUND_TIMEOUT))
-      while ! proof_valid "$PROOF_FILE"; do
-        if (( SECONDS >= deadline )); then
-          echo "timed out waiting for a valid faucet proof at $PROOF_FILE" >&2
+      if [[ "$AUTO_FUNDED" -eq 0 ]]; then
+        echo
+        echo "== funding step (manual) =================================================="
+        echo "Fund this asset-lock public key through a Dash testnet Platform faucet"
+        echo "(the InstantSend asset-lock flow; e.g. $FAUCET_URL/,"
+        echo "the same app is also served at https://faucet.dashhq.org/):"
+        echo "  $ASSET_LOCK_PUB"
+        echo "Save the faucet's JSON response — the object with keys \"assetLockProof\","
+        echo "\"txid\" and \"creditsAmount\" — to:"
+        echo "  $PROOF_FILE"
+        echo "The script picks the file up automatically and continues."
+        echo "=========================================================================="
+        echo
+        if [[ "$NO_WAIT" -eq 1 ]]; then
+          echo "Not waiting for funding (--no-wait); rerun after the faucet step." >&2
           exit 3
         fi
-        sleep 5
-      done
-      echo "== faucet proof found and parseable at $PROOF_FILE"
+        deadline=$((SECONDS + FUND_TIMEOUT))
+        while ! proof_valid "$PROOF_FILE"; do
+          if (( SECONDS >= deadline )); then
+            echo "timed out waiting for a valid faucet proof at $PROOF_FILE" >&2
+            exit 3
+          fi
+          sleep 5
+        done
+        echo "== faucet proof found and parseable at $PROOF_FILE"
+      fi
     else
       echo "== using existing faucet proof $PROOF_FILE"
     fi
