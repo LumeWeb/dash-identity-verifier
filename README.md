@@ -19,6 +19,7 @@ proof-enabled trusted-quorum light client.
 |---|---|---|
 | GET | `/healthz` | Liveness probe (does not prove Platform reachability) |
 | GET | `/v1/identities/{identity_id}?network=mainnet\|testnet` | Identity exists + revision |
+| GET | `/v1/identities/{identity_id}/keys?network=...` | All public keys of the identity, ascending key id, disabled keys included; same per-key shape as the single-key fetch. Never paginated: Platform returns the full key set with the identity state, so this is a complete listing — match slot material against `public_key` (or its hash160) instead of guessing ids |
 | GET | `/v1/identities/{identity_id}/keys/{key_id}?network=...` | Key purpose, security level, type, read-only, disabled/expires-at, total budget, contract bounds, public_key (hex of key material; for ECDSA_SECP256K1 the 33-byte compressed pubkey — compare against a recovered signer pubkey) |
 | GET | `/v1/identities/{identity_id}/keys/{key_id}/budget?network=...` | Remaining signing budget (Drive proof query); `null` = no budget / unknown key |
 | GET | `/v1/names/{name}?network=...` | DPNS name → owner identity id |

@@ -91,7 +91,12 @@ pub async fn get_key(sdk: &Sdk, raw_id: &str, key_id: KeyID) -> Result<KeyDto, V
     let key = identity
         .get_public_key_by_id(key_id)
         .ok_or(VerifierError::NotFound("key"))?;
+    Ok(key_dto(key_id, key))
+}
 
+/// Map one Platform public key to the API's JSON shape. Shared by get_key and list_keys so
+/// both endpoints render keys identically.
+pub fn key_dto(key_id: KeyID, key: &IdentityPublicKey) -> KeyDto {
     let (
         purpose,
         security_level,
@@ -127,7 +132,7 @@ pub async fn get_key(sdk: &Sdk, raw_id: &str, key_id: KeyID) -> Result<KeyDto, V
         ),
     };
 
-    Ok(KeyDto {
+    KeyDto {
         key_id,
         purpose,
         security_level,
@@ -138,7 +143,40 @@ pub async fn get_key(sdk: &Sdk, raw_id: &str, key_id: KeyID) -> Result<KeyDto, V
         total_budget,
         contract_bounds: bounds.as_ref().map(bounds_json),
         public_key: bytes_hex(key_data),
-    })
+    }
+}
+
+/// Every public key of an identity, in ascending key-id order, disabled keys included.
+///
+/// Completeness is structural: Platform returns the identity's full key set with the identity
+/// state, so this listing never pages or truncates. Consumers that must classify keys by
+/// material (e.g. App Connect session-key verification) match against `public_key` bytes —
+/// or their hash160 for HASH160-type registrations — instead of guessing key ids, which the
+/// platform allocates as highest-existing-id-plus-one and therefore cannot be derived from a
+/// public key.
+#[derive(Debug, Serialize)]
+pub struct KeysDto {
+    pub identity_id: String,
+    pub keys: Vec<KeyDto>,
+}
+
+/// List all public keys of an identity. 404 when the identity is absent; an identity with no
+/// keys is impossible on Platform, but the endpoint degrades to an empty list if ever seen.
+pub async fn list_keys(sdk: &Sdk, raw_id: &str) -> Result<KeysDto, VerifierError> {
+    let id = parse_identifier(raw_id)?;
+    let identity = Identity::fetch(sdk, id)
+        .await?
+        .ok_or(VerifierError::NotFound("identity"))?;
+    match identity {
+        Identity::V0(inner) => Ok(KeysDto {
+            identity_id: identifier_hex(&id),
+            keys: inner
+                .public_keys
+                .iter()
+                .map(|(key_id, key)| key_dto(*key_id, key))
+                .collect(),
+        }),
+    }
 }
 
 /// Map a key's contract bound to the API's JSON shape. Platform serializes ids as bs58;
