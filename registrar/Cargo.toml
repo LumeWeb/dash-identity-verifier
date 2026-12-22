@@ -27,6 +27,7 @@ reqwest = { version = "0.12", features = ["json"] }
 rand = "0.8"
 hex = "0.4"
 secp256k1 = "0.30"
+key-wallet = { git = "https://github.com/dashpay/rust-dashcore", tag = "v0.46.1" }
 
 [[bin]]
 name = "gen-keys"
@@ -43,3 +44,7 @@ path = "src/bin/register_contract.rs"
 [[bin]]
 name = "fund-identity"
 path = "src/bin/fund_identity.rs"
+
+[[bin]]
+name = "derive-keys"
+path = "src/bin/derive_keys.rs"

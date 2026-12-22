@@ -82,7 +82,7 @@ fn prng(seed: &str, length: usize) -> String {
 /// most 3 for d <= 6); longer targets fall back to the generic path.
 fn hex_prefix_matches(salt: &str, target: &str, nonce: u64) -> bool {
     let digest = Sha256::digest(format!("{salt}{nonce}").as_bytes());
-    let bytes = (target.len() + 1) / 2;
+    let bytes = target.len().div_ceil(2);
     if bytes <= 3 {
         let mut head = [0u8; 3];
         head[..bytes].copy_from_slice(&digest[..bytes]);
@@ -240,7 +240,7 @@ async fn main() -> ExitCode {
         None => return fail("challenge response has no challenge params"),
     };
     let c = match params.get("c").and_then(serde_json::Value::as_u64) {
-        Some(v) if v >= 1 && v <= 10_000 => v,
+        Some(v) if (1..=10_000).contains(&v) => v,
         _ => return fail("challenge has invalid sub-challenge count"),
     };
     let s = match params.get("s").and_then(serde_json::Value::as_u64) {

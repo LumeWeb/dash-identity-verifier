@@ -38,7 +38,7 @@ exits with code 2 at startup.
 - `src/error.rs` — error envelope and reason codes
 - `src/config.rs` — environment parsing and fail-fast validation
 - `tests/mock_fetch.rs` — offline harness used by the suites
-- `registrar/` — detached testnet fixture tooling (gen-keys, fund-identity, register-identity, register-contract);
+- `registrar/` — detached fixture tooling (gen-keys, derive-keys, fund-identity, register-identity, register-contract); derive-keys derives DIP-9-path keys from a BIP-39 seed (testnet or mainnet; seed via env/file, never argv);
   it writes to Platform and is deliberately never linked into the read-only service
 - `scripts/e2e-testnet.sh` — end-to-end flow: throwaway fixtures on testnet + HTTP assertions
 
