@@ -1126,6 +1126,7 @@ dependencies = [
  "dash-sdk",
  "dpp",
  "hex",
+ "key-wallet",
  "rand 0.8.8",
  "reqwest",
  "rs-dapi-client",

@@ -17,9 +17,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
+use dash_registrar::parse_network;
 use dash_sdk::platform::transition::put_contract::PutContract;
 use dash_sdk::platform::Fetch;
-use dash_sdk::{Sdk, SdkBuilder};
+use dash_sdk::{RequestSettings, Sdk, SdkBuilder};
 use dpp::dashcore::Network;
 use dpp::data_contract::accessors::v0::{DataContractV0Getters, DataContractV0Setters};
 use dpp::identity::accessors::IdentityGettersV0;
@@ -62,7 +63,7 @@ struct Args {
     private_key_env: String,
 
     /// Optional explicit DAPI address. Omit to use the SDK's default
-    /// testnet seed list.
+    /// seed list for --network (mainnet/testnet).
     #[arg(short = 'a', long = "address")]
     address: Option<String>,
 
@@ -71,21 +72,15 @@ struct Args {
     #[arg(short = 'n', long = "network", default_value = "testnet")]
     network: String,
 
+    /// Per-request deadline in seconds for DAPI calls. State-transition
+    /// confirmation can exceed the client default on loaded networks; unset
+    /// uses the SDK default.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    request_timeout_secs: Option<u64>,
+
     /// Optional devnet name (only when --network devnet).
     #[arg(long = "devnet")]
     devnet_name: Option<String>,
-}
-
-fn parse_network(s: &str) -> Result<Network, String> {
-    match s.to_ascii_lowercase().as_str() {
-        "mainnet" | "main" => Ok(Network::Mainnet),
-        "testnet" | "test" => Ok(Network::Testnet),
-        "devnet" | "dev" => Ok(Network::Devnet),
-        "regtest" => Ok(Network::Regtest),
-        other => Err(format!(
-            "unknown network '{other}' (expected mainnet | testnet | devnet | regtest)"
-        )),
-    }
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
@@ -141,15 +136,24 @@ async fn run() -> Result<(), String> {
     // fetch, so the owner must already be correct here.
     data_contract.set_owner_id(identity_id);
 
-    let builder = match args.address.as_deref() {
+    let mut builder = match args.address.as_deref() {
         Some(addr) => {
             let address = addr
                 .parse()
                 .map_err(|e| format!("failed to parse --address {addr}: {e}"))?;
             SdkBuilder::new(AddressList::from_iter([address])).with_network(network)
         }
-        // Testnet default seeds; explicit --address is required for other networks.
-        None => SdkBuilder::new_testnet(),
+        // Default seeds per network; explicit --address is required where the
+        // SDK ships none (devnet/regtest).
+        None => match network {
+            Network::Mainnet => SdkBuilder::new_mainnet(),
+            Network::Testnet => SdkBuilder::new_testnet(),
+            other => {
+                return Err(format!(
+                    "no SDK default seeds for {other}; provide --address explicitly"
+                ));
+            }
+        },
     };
 
     let context_provider = TrustedHttpContextProvider::new(
@@ -159,15 +163,27 @@ async fn run() -> Result<(), String> {
     )
     .map_err(|e| format!("failed to build context provider: {e}"))?;
 
+    if let Some(secs) = args.request_timeout_secs {
+        builder = builder.with_settings(RequestSettings {
+            retries: Some(3),
+            timeout: Some(std::time::Duration::from_secs(secs)),
+            ..Default::default()
+        });
+    }
+
     let sdk: Sdk = builder
         .with_context_provider(context_provider)
         .build()
         .map_err(|e| format!("failed to build SDK: {e}"))?;
 
+    let seeds_label = args
+        .address
+        .as_deref()
+        .map(String::from)
+        .unwrap_or_else(|| format!("default {network} seeds"));
     eprintln!(
         "Fetching identity {} from {}...",
-        args.identity_id,
-        args.address.as_deref().unwrap_or("default testnet seeds")
+        args.identity_id, seeds_label
     );
     let identity = Identity::fetch(&sdk, identity_id)
         .await

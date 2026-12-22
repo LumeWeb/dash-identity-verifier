@@ -165,6 +165,21 @@ throwaways only; delete the directory when done. The script writes on-chain and 
 testnet access, so it never runs in CI. Each full run registers one new throwaway contract;
 fixtures are harmless on testnet and cannot be deleted.
 
+Keys do not have to be throwaway. `registrar/derive-keys` derives the same env-file shape
+deterministically from a Dash wallet seed (BIP-39), walking the DIP-9 identity-authentication
+path that wallet clients follow, so a funded, backed-up wallet can own the registered identity
+and contract on testnet or mainnet. The seed is read from an environment variable (default
+`DASH_SEED`) or `--seed-file`, never from argv; stdout shows only derivation paths and public
+keys, which you can compare against your wallet's derived keys to confirm compatibility.
+
+```bash
+DASH_SEED="<12-word phrase>" cargo run --manifest-path registrar/Cargo.toml --bin derive-keys -- \
+  --out .e2e/keys.env --network testnet
+```
+
+A pre-seeded `keys.env` in the work dir is picked up by `scripts/e2e-testnet.sh` (it then funds
+and registers from the derived keys); `--keys FILE` reuses an already-registered identity.
+
 ## Docker
 
 CI publishes `ghcr.io/lumeweb/dash-identity-verifier`: pushes to `develop` get `latest` plus an

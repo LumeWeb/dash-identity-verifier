@@ -1,6 +1,7 @@
-//! Registers a faucet-funded testnet Platform identity.
+//! Registers a faucet-funded Platform identity (testnet by default; mainnet
+//! with --network once a real funded asset-lock proof exists).
 //!
-//! Flow: `gen-keys` produces the key material; the testnet faucet's asset-lock
+//! Flow: `gen-keys` (or `derive-keys`) produces the key material; the faucet's asset-lock
 //! (InstantSend) flow locks tDASH to the asset-lock public key and returns a
 //! proof JSON; this tool turns that proof into an AssetLockProof and calls
 //! PutIdentity::put_to_platform_and_wait_for_response_with_private_key.
@@ -9,12 +10,13 @@
 //! from the asset-lock input addresses (platform issue #3095), so whatever value
 //! we put there is discarded.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::num::NonZeroUsize;
 
 use clap::Parser;
+use dash_registrar::parse_env_file;
 use dash_sdk::dpp::dashcore::{Network, PrivateKey};
 use dash_sdk::dpp::identity::identity_public_key::v0::IdentityPublicKeyV0;
 use dash_sdk::dpp::identity::{
@@ -24,7 +26,7 @@ use dash_sdk::dpp::platform_value::string_encoding::Encoding;
 use dash_sdk::dpp::platform_value::{BinaryData, Identifier};
 use dash_sdk::dpp::prelude::AssetLockProof;
 use dash_sdk::platform::transition::put_identity::PutIdentity;
-use dash_sdk::{Sdk, SdkBuilder};
+use dash_sdk::{RequestSettings, Sdk, SdkBuilder};
 use rand::Rng;
 use rs_dapi_client::AddressList;
 use rs_sdk_trusted_context_provider::TrustedHttpContextProvider;
@@ -44,25 +46,19 @@ struct Args {
     #[arg(short, long)]
     proof_file: String,
 
-    /// Optional explicit DAPI address; omit for SDK default testnet seeds.
+    /// Optional explicit DAPI address; omit for SDK default seeds of --network.
     #[arg(short, long)]
     address: Option<String>,
-}
 
-fn read_env(path: &str) -> Result<HashMap<String, String>, String> {
-    let mut map = HashMap::new();
-    let contents = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path))?;
-    for line in contents.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let (k, v) = line
-            .split_once('=')
-            .ok_or_else(|| format!("bad line in {path}: {line}"))?;
-        map.insert(k.trim().to_string(), v.trim().to_string());
-    }
-    Ok(map)
+    /// Network: testnet | mainnet (devnet/regtest require --address).
+    #[arg(short = 'n', long = "network", default_value = "testnet")]
+    network: String,
+
+    /// Per-request deadline in seconds for DAPI calls. State-transition
+    /// confirmation can exceed the client default on loaded networks; unset
+    /// uses the SDK default.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    request_timeout_secs: Option<u64>,
 }
 
 fn parse_purpose(s: &str) -> Result<Purpose, String> {
@@ -86,7 +82,8 @@ fn parse_security_level(s: &str) -> Result<SecurityLevel, String> {
 
 async fn run() -> Result<(), String> {
     let args = Args::parse();
-    let env = read_env(&args.keys)?;
+    let network = dash_registrar::parse_network(&args.network)?;
+    let env = parse_env_file(&args.keys)?;
 
     // --- faucet proof -> AssetLockProof -------------------------------------
     let raw = fs::read_to_string(&args.proof_file)
@@ -173,24 +170,40 @@ async fn run() -> Result<(), String> {
 
     // --- sdk -----------------------------------------------------------------
     let context_provider = TrustedHttpContextProvider::new(
-        Network::Testnet,
+        network,
         None,
         NonZeroUsize::new(100).expect("non-zero cache size"),
     )
     .map_err(|e| format!("context provider: {e}"))?;
-    let builder = match args.address.as_deref() {
+    let mut builder = match args.address.as_deref() {
         Some(addr) => SdkBuilder::new(AddressList::from_iter([addr
             .parse()
             .map_err(|e| format!("failed to parse --address {addr}: {e}"))?]))
-        .with_network(Network::Testnet),
-        None => SdkBuilder::new_testnet(),
+        .with_network(network),
+        None => match network {
+            Network::Mainnet => SdkBuilder::new_mainnet(),
+            Network::Testnet => SdkBuilder::new_testnet(),
+            other => {
+                return Err(format!(
+                    "no SDK default seeds for {other}; provide --address explicitly"
+                ));
+            }
+        },
     };
+    if let Some(secs) = args.request_timeout_secs {
+        builder = builder.with_settings(RequestSettings {
+            retries: Some(3),
+            timeout: Some(std::time::Duration::from_secs(secs)),
+            ..Default::default()
+        });
+    }
+
     let sdk: Sdk = builder
         .with_context_provider(context_provider)
         .build()
         .map_err(|e| format!("failed to build SDK: {e}"))?;
 
-    eprintln!("Registering identity via asset lock proof over testnet DAPI...");
+    eprintln!("Registering identity via asset lock proof over {network} DAPI...");
     let registered = identity
         .put_to_platform_and_wait_for_response_with_private_key(
             &sdk,

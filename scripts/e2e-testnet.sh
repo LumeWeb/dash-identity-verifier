@@ -30,11 +30,23 @@
 #   --manual-fund      skip headless auto-funding; wait for a manual proof
 #   --no-wait          don't wait for funding; print instructions and exit 3
 #   --keep-running     leave the local verifier running after assertions
+#
+# Env:
+#   REQUEST_TIMEOUT_SECS=N  per-request DAPI deadline (seconds) for the register
+#                           tools; raise it when state-transition confirmation is
+#                           slow on loaded networks (default: SDK behavior).
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK_DIR="$REPO_ROOT/.e2e"
 KEYS_FILE=""
+# Optional per-request DAPI deadline, passed through to the register tools.
+# Expansion sites use the guarded form because an empty array under `set -u`
+# is an unbound variable on bash < 4.4 (macOS ships 3.2).
+REQ_TIMEOUT_ARGS=()
+if [[ -n "${REQUEST_TIMEOUT_SECS:-}" ]]; then
+  REQ_TIMEOUT_ARGS=(--request-timeout-secs "$REQUEST_TIMEOUT_SECS")
+fi
 BASE_URL=""
 CONTRACT_JSON="$REPO_ROOT/registrar/fixtures/e2e-contract.json"
 DOC_TYPE="e2eProbe"
@@ -176,7 +188,7 @@ else
       echo "== using existing faucet proof $PROOF_FILE"
     fi
     echo "== registering identity from asset-lock proof"
-    "$BIN/register-identity" --keys "$KEYFILE" --proof-file "$PROOF_FILE"
+    "$BIN/register-identity" --keys "$KEYFILE" --proof-file "$PROOF_FILE" "${REQ_TIMEOUT_ARGS[@]+"${REQ_TIMEOUT_ARGS[@]}"}"
     IDENTITY_HEX="$(grep -E '^IDENTITY_ID_HEX=' "$KEYFILE" | cut -d= -f2 || true)"
     IDENTITY_B58="$(grep -E '^IDENTITY_ID_BASE58=' "$KEYFILE" | cut -d= -f2 || true)"
     if [[ -z "$IDENTITY_HEX" || -z "$IDENTITY_B58" ]]; then
@@ -194,7 +206,7 @@ if [[ -z "$SIGNING_WIF" ]]; then
 fi
 CONTRACT_OUT="$WORK_DIR/contract.out"
 # Signing key goes through the environment, not argv (argv is world-readable via ps / /proc).
-CONTRACT_PRIVATE_KEY="$SIGNING_WIF" "$BIN/register-contract" --contract "$CONTRACT_JSON" --identity "$IDENTITY_B58" | tee "$CONTRACT_OUT"
+CONTRACT_PRIVATE_KEY="$SIGNING_WIF" "$BIN/register-contract" --contract "$CONTRACT_JSON" --identity "$IDENTITY_B58" "${REQ_TIMEOUT_ARGS[@]+"${REQ_TIMEOUT_ARGS[@]}"}" | tee "$CONTRACT_OUT"
 CONTRACT_HEX="$(sed -nE 's/^  contract_id_hex: (.*)$/\1/p' "$CONTRACT_OUT")"
 CONTRACT_B58="$(sed -nE 's/^  contract_id: (.*)$/\1/p' "$CONTRACT_OUT")"
 if [[ -z "$CONTRACT_HEX" || -z "$CONTRACT_B58" ]]; then
