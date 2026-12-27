@@ -11,7 +11,10 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-use dash_sdk::dpp::dashcore::{Network, PrivateKey};
+use dash_sdk::dpp::dashcore::transaction::special_transaction::TransactionPayload;
+use dash_sdk::dpp::dashcore::{Network, OutPoint, PrivateKey, PublicKey, Transaction};
+use dash_sdk::dpp::identity::state_transition::asset_lock_proof::chain::ChainAssetLockProof;
+use dash_sdk::dpp::prelude::AssetLockProof;
 use key_wallet::bip32::{ChildNumber, DerivationPath, ExtendedPrivKey};
 use key_wallet::dip9::{
     IDENTITY_AUTHENTICATION_PATH_MAINNET, IDENTITY_AUTHENTICATION_PATH_TESTNET,
@@ -76,6 +79,76 @@ pub fn parse_env_file(path: &str) -> Result<HashMap<String, String>, String> {
         map.insert(k.trim().to_string(), v.trim().to_string());
     }
     Ok(map)
+}
+
+/// Load an asset-lock proof file: full faucet response JSON or bare hex. The
+/// result carries the `$type` discriminator rs-sdk's AssetLockProof enum
+/// needs; one already present (e.g. a chain proof) passes through untouched.
+pub fn load_proof_json(path: &str) -> Result<serde_json::Value, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
+    let raw = raw.trim();
+    let proof_hex = match serde_json::from_str::<serde_json::Value>(raw).ok() {
+        Some(v) if v.is_object() => v
+            .get("assetLockProof")
+            .and_then(|p| p.as_str())
+            .ok_or_else(|| format!("{path}: JSON object has no assetLockProof field"))?
+            .to_string(),
+        _ => raw.to_string(),
+    };
+    let proof_bytes = hex::decode(proof_hex).map_err(|e| format!("proof hex: {e}"))?;
+    let mut proof_obj: serde_json::Value =
+        serde_json::from_slice(&proof_bytes).map_err(|e| format!("proof json: {e}"))?;
+    // The faucet stores the compact instantLock/transaction/outputIndex shape,
+    // and rs-sdk's AssetLockProof enum needs an instant-type discriminator that
+    // the faucet file lacks. A file already carrying one passes through untouched.
+    if proof_obj.get("$type").is_none() {
+        proof_obj
+            .as_object_mut()
+            .ok_or_else(|| "asset lock proof is not a JSON object".to_string())?
+            .insert("$type".into(), serde_json::Value::String("instant".into()));
+    }
+    Ok(proof_obj)
+}
+
+/// Validate the credit output a chain proof will reference and return its duffs.
+/// Mirrors Drive's payload/vout/P2PKH checks; the key-hash guard is extra — a
+/// foreign key would otherwise pass locally and fail only after broadcast.
+pub fn validate_chain_funding_output(
+    transaction: &Transaction,
+    vout: u32,
+    owner_public_key: &PublicKey,
+) -> Result<u64, String> {
+    let payload = match &transaction.special_transaction_payload {
+        Some(TransactionPayload::AssetLockPayloadType(payload)) => payload,
+        _ => return Err("funding transaction has no asset-lock special payload".into()),
+    };
+    let output = payload
+        .credit_outputs
+        .get(vout as usize)
+        .ok_or_else(|| format!("no credit output at index {vout} in the funding transaction"))?;
+    if !output.script_pubkey.is_p2pkh() {
+        return Err(format!("credit output {vout} is not P2PKH"));
+    }
+    let owner_hash = owner_public_key.pubkey_hash();
+    let expected: &[u8] = owner_hash.as_ref();
+    if output.script_pubkey.p2pkh_public_key_hash_bytes() != Some(expected) {
+        return Err(format!(
+            "credit output {vout} pays to a different key than the asset-lock public key \
+             (expected hash160 {})",
+            hex::encode(expected)
+        ));
+    }
+    Ok(output.value)
+}
+
+/// Build the Chain asset-lock proof for a chain-locked funding tx's credit
+/// output. `height` is the mined block height: Drive accepts a chain proof only
+/// while tx_height <= core_chain_locked_height, so that is always in range.
+pub fn chain_asset_lock_proof(transaction: &Transaction, vout: u32, height: u32) -> AssetLockProof {
+    AssetLockProof::Chain(ChainAssetLockProof {
+        core_chain_locked_height: height,
+        out_point: OutPoint::new(transaction.txid(), vout),
+    })
 }
 
 // --- seed derivation ---------------------------------------------------------
@@ -186,6 +259,11 @@ pub fn derive_from_seed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dash_sdk::dpp::dashcore::consensus::Encodable;
+    use dash_sdk::dpp::dashcore::transaction::special_transaction::asset_lock::AssetLockPayload;
+    use dash_sdk::dpp::dashcore::InstantLock;
+    use dash_sdk::dpp::dashcore::{ScriptBuf, TxIn, TxOut};
+    use dash_sdk::dpp::platform_value::BinaryData;
 
     // Classic BIP-39 test phrase — zero real value, safe to embed.
     const TEST_PHRASE: &str =
@@ -237,6 +315,234 @@ mod tests {
         let err = derive_from_seed("not a real mnemonic", "", Network::Testnet, 0)
             .expect_err("must fail");
         assert!(err.contains("mnemonic"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn load_proof_json_accepts_faucet_envelope() {
+        let dir = std::env::temp_dir().join(format!(
+            "dash-registrar-proof-envelope-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("tmpdir");
+        let path = dir.join("proof.json");
+        let inner = serde_json::json!({
+            "instantLock": "ab",
+            "transaction": "cd",
+            "outputIndex": 2,
+        });
+        let envelope = serde_json::json!({
+            "assetLockProof": hex::encode(serde_json::to_vec(&inner).expect("encode")),
+            "txid": "0000000000000000000000000000000000000000000000000000000000000001",
+            "creditsAmount": 1000,
+        });
+        std::fs::write(&path, serde_json::to_string(&envelope).unwrap()).expect("seed file");
+
+        let loaded = super::load_proof_json(path.to_str().unwrap()).expect("load");
+        assert_eq!(loaded["$type"], serde_json::json!("instant"));
+        assert_eq!(loaded["outputIndex"], serde_json::json!(2));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn load_proof_json_output_parses_as_instant_asset_lock_proof() {
+        // The chain proof path accepts --proof-file by parsing the loaded object
+        // into the SDK's instant variant; pin that glue here.
+        let dir = std::env::temp_dir().join(format!(
+            "dash-registrar-proof-roundtrip-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("tmpdir");
+        let path = dir.join("proof.json");
+
+        let owner = test_key(7);
+        let tx = asset_lock_tx(&owner, 100_000_000);
+        let mut tx_blob = Vec::new();
+        tx.consensus_encode(&mut tx_blob)
+            .expect("encode funding tx");
+        let mut lock_blob = Vec::new();
+        InstantLock::default()
+            .consensus_encode(&mut lock_blob)
+            .expect("encode instant lock");
+
+        // BinaryData produces the same base64 wire shape RawInstantLockProof expects.
+        let inner = serde_json::json!({
+            "instantLock": serde_json::to_value(BinaryData::new(lock_blob)).expect("lock value"),
+            "transaction": serde_json::to_value(BinaryData::new(tx_blob)).expect("tx value"),
+            "outputIndex": 0,
+        });
+        let envelope = serde_json::json!({
+            "assetLockProof": hex::encode(serde_json::to_vec(&inner).expect("encode")),
+        });
+        std::fs::write(&path, serde_json::to_string(&envelope).unwrap()).expect("seed file");
+
+        let loaded = super::load_proof_json(path.to_str().unwrap()).expect("load");
+        let proof: AssetLockProof = serde_json::from_value(loaded).expect("parse instant proof");
+        match proof {
+            AssetLockProof::Instant(instant) => {
+                assert_eq!(instant.transaction.txid(), tx.txid());
+                assert_eq!(instant.output_index, 0);
+            }
+            AssetLockProof::Chain(_) => panic!("expected the instant variant"),
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn load_proof_json_accepts_bare_hex() {
+        let dir = std::env::temp_dir().join(format!(
+            "dash-registrar-proof-barehex-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("tmpdir");
+        let path = dir.join("proof.hex");
+        let inner = serde_json::json!({"instantLock": "ab", "outputIndex": 0});
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n",
+                hex::encode(serde_json::to_vec(&inner).expect("encode"))
+            ),
+        )
+        .expect("seed file");
+
+        let loaded = super::load_proof_json(path.to_str().unwrap()).expect("load");
+        assert_eq!(loaded["$type"], serde_json::json!("instant"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn load_proof_json_passes_through_existing_type_tag() {
+        let dir = std::env::temp_dir().join(format!(
+            "dash-registrar-proof-typetag-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("tmpdir");
+        let path = dir.join("chain.json");
+        let inner = serde_json::json!({"$type": "chain", "coreChainLockedHeight": 5});
+        std::fs::write(
+            &path,
+            hex::encode(serde_json::to_vec(&inner).expect("encode")),
+        )
+        .expect("seed file");
+
+        let loaded = super::load_proof_json(path.to_str().unwrap()).expect("load");
+        assert_eq!(loaded["$type"], serde_json::json!("chain"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn load_proof_json_rejects_garbage() {
+        let dir = std::env::temp_dir().join(format!(
+            "dash-registrar-proof-garbage-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("tmpdir");
+        let path = dir.join("bad.hex");
+        std::fs::write(&path, "not hex at all").expect("seed file");
+        let err = super::load_proof_json(path.to_str().unwrap()).expect_err("must fail");
+        assert!(err.contains("proof hex"), "unexpected error: {err}");
+
+        let path2 = dir.join("no-field.json");
+        std::fs::write(&path2, "{\"txid\": \"01\"}").expect("seed file");
+        let err = super::load_proof_json(path2.to_str().unwrap()).expect_err("must fail");
+        assert!(err.contains("assetLockProof"), "unexpected error: {err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn asset_lock_tx(owner: &PrivateKey, value: u64) -> Transaction {
+        let script = ScriptBuf::new_p2pkh(&owner.public_key().pubkey_hash());
+        Transaction {
+            version: 3,
+            lock_time: 0,
+            input: vec![TxIn {
+                previous_output: OutPoint::null(),
+                script_sig: ScriptBuf::new(),
+                sequence: 0,
+                witness: Default::default(),
+            }],
+            output: vec![],
+            special_transaction_payload: Some(TransactionPayload::AssetLockPayloadType(
+                AssetLockPayload {
+                    version: 1,
+                    credit_outputs: vec![TxOut {
+                        value,
+                        script_pubkey: script,
+                    }],
+                },
+            )),
+        }
+    }
+
+    fn test_key(byte: u8) -> PrivateKey {
+        PrivateKey::from_byte_array(&[byte; 32], Network::Testnet).expect("valid test key")
+    }
+
+    #[test]
+    fn chain_funding_output_validation_accepts_the_owned_p2pkh_credit_output() {
+        let owner = test_key(2);
+        let tx = asset_lock_tx(&owner, 100_000_000);
+        assert_eq!(
+            super::validate_chain_funding_output(&tx, 0, &owner.public_key()),
+            Ok(100_000_000)
+        );
+    }
+
+    #[test]
+    fn chain_funding_output_validation_rejects_a_foreign_key() {
+        let owner = test_key(2);
+        let tx = asset_lock_tx(&owner, 1);
+        let stranger = test_key(3);
+        let err = super::validate_chain_funding_output(&tx, 0, &stranger.public_key())
+            .expect_err("must fail");
+        assert!(err.contains("different key"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn chain_funding_output_validation_rejects_bad_shapes() {
+        let owner = test_key(2);
+        let mut plain = asset_lock_tx(&owner, 1);
+        plain.special_transaction_payload = None;
+        assert!(super::validate_chain_funding_output(&plain, 0, &owner.public_key()).is_err());
+
+        // Output index past the credit outputs.
+        let tx = asset_lock_tx(&owner, 1);
+        assert!(super::validate_chain_funding_output(&tx, 1, &owner.public_key()).is_err());
+
+        let mut non_p2pkh = asset_lock_tx(&owner, 1);
+        if let Some(TransactionPayload::AssetLockPayloadType(payload)) =
+            &mut non_p2pkh.special_transaction_payload
+        {
+            payload.credit_outputs[0].script_pubkey = ScriptBuf::new_op_return(&[]);
+        }
+        let err = super::validate_chain_funding_output(&non_p2pkh, 0, &owner.public_key())
+            .expect_err("must fail");
+        assert!(err.contains("not P2PKH"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn chain_proof_pins_outpoint_height_and_wire_shape() {
+        let owner = test_key(4);
+        let tx = asset_lock_tx(&owner, 1);
+        let proof = super::chain_asset_lock_proof(&tx, 0, 12345);
+
+        match &proof {
+            AssetLockProof::Chain(chain) => {
+                assert_eq!(chain.core_chain_locked_height, 12345);
+                assert_eq!(chain.out_point.txid, tx.txid());
+                assert_eq!(chain.out_point.vout, 0);
+            }
+            other => panic!("expected a chain proof, got {other:?}"),
+        }
+
+        // The wire shape the node receives: internally tagged, camelCase,
+        // outPoint in dashcore's human-readable "<txid>:<vout>" string form.
+        let json = serde_json::to_value(&proof).expect("serialize");
+        assert_eq!(json["$type"], serde_json::json!("chain"));
+        assert_eq!(json["coreChainLockedHeight"], serde_json::json!(12345));
+        assert_eq!(
+            json["outPoint"],
+            serde_json::json!(format!("{}:0", tx.txid()))
+        );
     }
 
     #[test]
