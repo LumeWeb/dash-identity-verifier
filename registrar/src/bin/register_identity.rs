@@ -1,10 +1,8 @@
-//! Registers a faucet-funded Platform identity (testnet by default; mainnet
-//! with --network once a real funded asset-lock proof exists).
+//! Registers a Platform identity funded by an asset lock.
 //!
-//! Flow: `gen-keys` (or `derive-keys`) produces the key material; the faucet's asset-lock
-//! (InstantSend) flow locks tDASH to the asset-lock public key and returns a
-//! proof JSON; this tool turns that proof into an AssetLockProof and calls
-//! PutIdentity::put_to_platform_and_wait_for_response_with_private_key.
+//! Faucet `instant` proofs stop verifying once their signing quorum rotates —
+//! typically within days. `--proof-kind chain` builds a permanent proof from
+//! the mined, chain-locked funding tx instead (including --txid sources).
 //!
 //! The identity's `id` field is a placeholder: the platform derives the real id
 //! from the asset-lock input addresses (platform issue #3095), so whatever value
@@ -14,9 +12,11 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::num::NonZeroUsize;
+use std::time::{Duration, Instant};
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use dash_registrar::parse_env_file;
+use dash_sdk::core::FetchedCoreTransaction;
 use dash_sdk::dpp::dashcore::{Network, PrivateKey};
 use dash_sdk::dpp::identity::identity_public_key::v0::IdentityPublicKeyV0;
 use dash_sdk::dpp::identity::{
@@ -25,26 +25,64 @@ use dash_sdk::dpp::identity::{
 use dash_sdk::dpp::platform_value::string_encoding::Encoding;
 use dash_sdk::dpp::platform_value::{BinaryData, Identifier};
 use dash_sdk::dpp::prelude::AssetLockProof;
+use dash_sdk::platform::transition::asset_lock_submission::submit_with_cl_height_retry;
 use dash_sdk::platform::transition::put_identity::PutIdentity;
+use dash_sdk::platform::transition::put_settings::PutSettings;
 use dash_sdk::{RequestSettings, Sdk, SdkBuilder};
 use rand::Rng;
 use rs_dapi_client::AddressList;
 use rs_sdk_trusted_context_provider::TrustedHttpContextProvider;
 use simple_signer::signer::SimpleSigner;
 
+/// How long to wait for the funding transaction to be mined and chain-locked.
+const DEFAULT_CHAIN_WAIT_TIMEOUT_SECS: u64 = 900;
+const CHAIN_LOCK_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum ProofKind {
+    /// Faucet InstantSend proof — fast, but expires with its signing quorum.
+    Instant,
+    /// Chain proof over the mined, chain-locked funding transaction — permanent.
+    Chain,
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "register-identity",
-    about = "Register a faucet-funded testnet Platform identity"
+    about = "Register a Platform identity funded by an asset lock (instant or chain proof)"
 )]
 struct Args {
-    /// Env file produced by gen-keys.
+    /// Env file produced by gen-keys or derive-keys.
     #[arg(short, long)]
     keys: String,
 
+    /// Asset-lock proof kind: "instant" uses the faucet's InstantSend
+    /// signature (expires as signing quorums rotate); "chain" builds a
+    /// permanent proof from the mined, chain-locked funding transaction.
+    #[arg(long, value_enum, default_value = "instant")]
+    proof_kind: ProofKind,
+
     /// File containing the faucet response JSON (or the raw proof hex).
+    /// Required for instant proofs; for chain proofs it names the funding tx
+    /// unless --txid is given.
     #[arg(short, long)]
-    proof_file: String,
+    proof_file: Option<String>,
+
+    /// Chain proofs only: asset-lock transaction id (64 hex chars) of a funding
+    /// tx locked outside the faucet. Mutually exclusive with --proof-file.
+    #[arg(long)]
+    txid: Option<String>,
+
+    /// Chain proofs only: index of the credit output inside the asset-lock
+    /// payload (the faucet locks to output 0). Only valid with --txid; a proof
+    /// file supplies its own output index.
+    #[arg(long)]
+    vout: Option<u32>,
+
+    /// Chain proofs only: seconds to wait for the funding tx to be mined and
+    /// chain-locked before failing (default 900).
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    chain_wait_timeout_secs: Option<u64>,
 
     /// Optional explicit DAPI address; omit for SDK default seeds of --network.
     #[arg(short, long)]
@@ -80,35 +118,208 @@ fn parse_security_level(s: &str) -> Result<SecurityLevel, String> {
     }
 }
 
+fn build_sdk(args: &Args, network: Network) -> Result<Sdk, String> {
+    let context_provider = TrustedHttpContextProvider::new(
+        network,
+        None,
+        NonZeroUsize::new(100).expect("non-zero cache size"),
+    )
+    .map_err(|e| format!("context provider: {e}"))?;
+    let mut builder = match args.address.as_deref() {
+        Some(addr) => SdkBuilder::new(AddressList::from_iter([addr
+            .parse()
+            .map_err(|e| format!("failed to parse --address {addr}: {e}"))?]))
+        .with_network(network),
+        None => match network {
+            Network::Mainnet => SdkBuilder::new_mainnet(),
+            Network::Testnet => SdkBuilder::new_testnet(),
+            other => {
+                return Err(format!(
+                    "no SDK default seeds for {other}; provide --address explicitly"
+                ));
+            }
+        },
+    };
+    if let Some(secs) = args.request_timeout_secs {
+        builder = builder.with_settings(RequestSettings {
+            retries: Some(3),
+            timeout: Some(Duration::from_secs(secs)),
+            ..Default::default()
+        });
+    }
+    builder
+        .with_context_provider(context_provider)
+        .build()
+        .map_err(|e| format!("failed to build SDK: {e}"))
+}
+
+fn instant_proof_from_file(args: &Args) -> Result<AssetLockProof, String> {
+    let path = args
+        .proof_file
+        .as_deref()
+        .ok_or("--proof-file is required for --proof-kind instant")?;
+    let proof_json = dash_registrar::load_proof_json(path)?;
+    serde_json::from_value(proof_json).map_err(|e| format!("AssetLockProof parse: {e}"))
+}
+
+/// Flip a display-form txid's byte order — the internal form some DAPI nodes
+/// resolve that the display form misses.
+fn reverse_txid_hex(txid_hex: &str) -> String {
+    let mut bytes = hex::decode(txid_hex).expect("txid validated as 64 hex chars");
+    bytes.reverse();
+    hex::encode(bytes)
+}
+
+/// Poll DAPI until the tx is mined and chain-locked or the timeout hits, trying
+/// both txid byte orders each round like the SDK's own funding-tx fetch: nodes
+/// differ in which form they resolve, and a miss means "not seen yet".
+async fn wait_for_chain_locked(
+    sdk: &Sdk,
+    txid_hex: &str,
+    timeout: Duration,
+) -> Result<FetchedCoreTransaction, String> {
+    let reversed_hex = reverse_txid_hex(txid_hex);
+    let started = Instant::now();
+    let mut last_status = String::new();
+    loop {
+        for candidate in [txid_hex, reversed_hex.as_str()] {
+            match sdk.get_transaction(candidate).await {
+                Ok(Some(fetched)) => {
+                    let status = format!(
+                        "height={} chain_locked={} instant_locked={}",
+                        fetched.height, fetched.is_chain_locked, fetched.is_instant_locked
+                    );
+                    if status != last_status {
+                        eprintln!("funding tx {txid_hex}: {status}");
+                        last_status = status;
+                    }
+                    // A height of 0 means the node reports the tx as mined but
+                    // has no block placement — not usable for a chain proof.
+                    if fetched.is_chain_locked && fetched.height > 0 {
+                        return Ok(fetched);
+                    }
+                }
+                Ok(None) => {
+                    if last_status.is_empty() {
+                        eprintln!("funding tx {txid_hex}: not yet visible to the DAPI node");
+                        last_status = "pending".to_string();
+                    }
+                }
+                Err(e) => eprintln!("warning: getTransaction({candidate}) failed: {e}"),
+            }
+        }
+        if started.elapsed() >= timeout {
+            return Err(format!(
+                "timed out after {}s waiting for {txid_hex} to be mined and chain-locked",
+                timeout.as_secs()
+            ));
+        }
+        tokio::time::sleep(CHAIN_LOCK_POLL_INTERVAL).await;
+    }
+}
+
+async fn chain_proof_from_tx(
+    sdk: &Sdk,
+    args: &Args,
+    asset_lock_privkey: &PrivateKey,
+) -> Result<AssetLockProof, String> {
+    let txid_hex: String;
+    let vout: u32;
+    if let Some(txid) = &args.txid {
+        let trimmed = txid.trim().to_ascii_lowercase();
+        if trimmed.len() != 64 || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(format!("--txid must be 64 hex characters, got '{trimmed}'"));
+        }
+        txid_hex = trimmed;
+        vout = args.vout.unwrap_or(0);
+    } else {
+        let path = args
+            .proof_file
+            .as_deref()
+            .expect("flag coherence checked in run()");
+        let proof_json = dash_registrar::load_proof_json(path)?;
+        match serde_json::from_value::<AssetLockProof>(proof_json) {
+            Ok(AssetLockProof::Instant(instant)) => {
+                txid_hex = instant.transaction().txid().to_string();
+                vout = instant.output_index();
+            }
+            Ok(AssetLockProof::Chain(_)) => {
+                return Err(
+                    "the proof file already carries a chain proof; pass --txid for the mined \
+                     funding transaction instead"
+                        .into(),
+                );
+            }
+            Err(e) => return Err(format!("AssetLockProof parse: {e}")),
+        }
+    }
+
+    let timeout = Duration::from_secs(
+        args.chain_wait_timeout_secs
+            .unwrap_or(DEFAULT_CHAIN_WAIT_TIMEOUT_SECS),
+    );
+    eprintln!(
+        "Waiting up to {}s for funding tx {txid_hex} to be mined and chain-locked...",
+        timeout.as_secs()
+    );
+    let fetched = wait_for_chain_locked(sdk, &txid_hex, timeout).await?;
+
+    let duffs = dash_registrar::validate_chain_funding_output(
+        &fetched.transaction,
+        vout,
+        &asset_lock_privkey.public_key(),
+    )?;
+    eprintln!(
+        "Funding tx chain-locked at height {} (credit output {vout} locks {duffs} duffs); \
+         building chain proof.",
+        fetched.height
+    );
+    Ok(dash_registrar::chain_asset_lock_proof(
+        &fetched.transaction,
+        vout,
+        fetched.height,
+    ))
+}
+
 async fn run() -> Result<(), String> {
     let args = Args::parse();
     let network = dash_registrar::parse_network(&args.network)?;
     let env = parse_env_file(&args.keys)?;
 
-    // --- faucet proof -> AssetLockProof -------------------------------------
-    let raw = fs::read_to_string(&args.proof_file)
-        .map_err(|e| format!("read {}: {e}", args.proof_file))?;
-    // Accept either the full faucet response JSON ({"assetLockProof": "<hex>"})
-    // or the bare proof hex.
-    let proof_hex = serde_json::from_str::<serde_json::Value>(raw.trim())
-        .ok()
-        .and_then(|v| {
-            v.get("assetLockProof")
-                .and_then(|p| p.as_str())
-                .map(String::from)
-        })
-        .unwrap_or_else(|| raw.trim().to_string());
-    let proof_bytes = hex::decode(proof_hex).map_err(|e| format!("proof hex: {e}"))?;
-    let mut proof_obj: serde_json::Value =
-        serde_json::from_slice(&proof_bytes).map_err(|e| format!("proof json: {e}"))?;
-    // The faucet stores the compact {"instantLock","transaction","outputIndex"}
-    // shape; rs-sdk's AssetLockProof enum needs the "$type":"instant" tag.
-    proof_obj
-        .as_object_mut()
-        .ok_or_else(|| "asset lock proof is not a JSON object".to_string())?
-        .insert("$type".into(), serde_json::Value::String("instant".into()));
-    let asset_lock_proof: AssetLockProof =
-        serde_json::from_value(proof_obj).map_err(|e| format!("AssetLockProof parse: {e}"))?;
+    if args.proof_kind == ProofKind::Instant {
+        if args.txid.is_some() {
+            return Err("--txid is only valid with --proof-kind chain".into());
+        }
+        if args.vout.is_some() {
+            return Err("--vout is only valid with --proof-kind chain".into());
+        }
+        if args.chain_wait_timeout_secs.is_some() {
+            return Err("--chain-wait-timeout-secs is only valid with --proof-kind chain".into());
+        }
+    } else {
+        match (&args.proof_file, &args.txid) {
+            (Some(_), Some(_)) => {
+                return Err(
+                    "--proof-file and --txid are mutually exclusive for chain proofs".into(),
+                )
+            }
+            (None, None) => {
+                return Err(
+                    "chain proofs need --txid, or --proof-file pointing at the faucet response \
+                     that funded the identity"
+                        .into(),
+                )
+            }
+            _ => {}
+        }
+        if args.vout.is_some() && args.txid.is_none() {
+            return Err(
+                "--vout is only valid with --txid; a proof file supplies its own output \
+                        index"
+                    .into(),
+            );
+        }
+    }
 
     let asset_lock_wif = env
         .get("ASSET_LOCK_PRIVATE_KEY_WIF")
@@ -169,51 +380,47 @@ async fn run() -> Result<(), String> {
     signer.add_identity_public_keys(sign_material);
 
     // --- sdk -----------------------------------------------------------------
-    let context_provider = TrustedHttpContextProvider::new(
-        network,
-        None,
-        NonZeroUsize::new(100).expect("non-zero cache size"),
-    )
-    .map_err(|e| format!("context provider: {e}"))?;
-    let mut builder = match args.address.as_deref() {
-        Some(addr) => SdkBuilder::new(AddressList::from_iter([addr
-            .parse()
-            .map_err(|e| format!("failed to parse --address {addr}: {e}"))?]))
-        .with_network(network),
-        None => match network {
-            Network::Mainnet => SdkBuilder::new_mainnet(),
-            Network::Testnet => SdkBuilder::new_testnet(),
-            other => {
-                return Err(format!(
-                    "no SDK default seeds for {other}; provide --address explicitly"
-                ));
-            }
-        },
+    let sdk = build_sdk(&args, network)?;
+
+    let kind_label = match args.proof_kind {
+        ProofKind::Instant => "instant",
+        ProofKind::Chain => "chain",
     };
-    if let Some(secs) = args.request_timeout_secs {
-        builder = builder.with_settings(RequestSettings {
-            retries: Some(3),
-            timeout: Some(std::time::Duration::from_secs(secs)),
-            ..Default::default()
-        });
+    let asset_lock_proof = match args.proof_kind {
+        ProofKind::Instant => instant_proof_from_file(&args)?,
+        ProofKind::Chain => chain_proof_from_tx(&sdk, &args, &asset_lock_privkey).await?,
+    };
+
+    eprintln!("Registering identity via {kind_label} asset lock proof over {network} DAPI...");
+    let registered = match args.proof_kind {
+        ProofKind::Instant => {
+            identity
+                .put_to_platform_and_wait_for_response_with_private_key(
+                    &sdk,
+                    asset_lock_proof,
+                    &asset_lock_privkey,
+                    &signer,
+                    None,
+                )
+                .await
+        }
+        // A chain proof can race Platform's own Core view: a proof height ahead
+        // of the node's tip is rejected with consensus 10506 until it catches
+        // up, so re-submit with a bumped fee while that settles.
+        ProofKind::Chain => {
+            submit_with_cl_height_retry(Some(PutSettings::default()), |settings| {
+                identity.put_to_platform_and_wait_for_response_with_private_key(
+                    &sdk,
+                    asset_lock_proof.clone(),
+                    &asset_lock_privkey,
+                    &signer,
+                    settings,
+                )
+            })
+            .await
+        }
     }
-
-    let sdk: Sdk = builder
-        .with_context_provider(context_provider)
-        .build()
-        .map_err(|e| format!("failed to build SDK: {e}"))?;
-
-    eprintln!("Registering identity via asset lock proof over {network} DAPI...");
-    let registered = identity
-        .put_to_platform_and_wait_for_response_with_private_key(
-            &sdk,
-            asset_lock_proof,
-            &asset_lock_privkey,
-            &signer,
-            None,
-        )
-        .await
-        .map_err(|e| format!("identity registration failed: {e}"))?;
+    .map_err(|e| format!("identity registration failed: {e}"))?;
 
     let (id_hex, id_base58, balance) = match &registered {
         Identity::V0(v0) => (
