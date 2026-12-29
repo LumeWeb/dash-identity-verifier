@@ -449,6 +449,13 @@ async fn run() -> Result<(), String> {
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
+    // SDK diagnostics vanish without a subscriber; RUST_LOG gates verbosity
+    // (errors by default) and stderr keeps the KEY=VALUE stdout contract clean.
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
+        .init();
+
     match run().await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {

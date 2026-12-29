@@ -28,6 +28,7 @@ rand = "0.8"
 hex = "0.4"
 secp256k1 = "0.30"
 key-wallet = { git = "https://github.com/dashpay/rust-dashcore", tag = "v0.46.1" }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [[bin]]
 name = "gen-keys"
