@@ -190,10 +190,12 @@ signing require different security levels:
 | 2 | TRANSFER | CRITICAL | Moving funds off the identity |
 | 3 | AUTHENTICATION | HIGH | Portal login: refuses MASTER/CRITICAL auth keys, requires HIGH |
 
-The asset-lock key stays separate from these slots (`ASSET_LOCK_*` in the env file, derivation
-path child 3, a reserved position existing derived material depends on). The HIGH login key
-derives at path child 4. One `keys.env` therefore satisfies both the portal login rule and
-DPP's contract-signing rule.
+Identity keys derive at path children matching their slots (0-3), the contiguous range
+wallet clients scan when deriving registration keys from a seed. The asset-lock key sits
+one child past that range (child 4, `ASSET_LOCK_*` in the env file) so scans never collide
+with funding material. Registrations made before the HIGH slot derived the asset lock at
+child 3; re-deriving those seeds now yields different funding material. One `keys.env`
+satisfies both the portal login rule and DPP's contract-signing rule.
 
 ## Testnet operations
 

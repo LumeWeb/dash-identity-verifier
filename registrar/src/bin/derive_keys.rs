@@ -15,7 +15,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use dash_registrar::{
-    derive_from_seed, parse_network, write_env_file, ASSET_LOCK_SLOT, IDENTITY_KEY_SHAPES,
+    derive_from_seed, parse_network, write_env_file, ASSET_LOCK_CHILD, IDENTITY_KEY_SHAPES,
 };
 use dash_sdk::dpp::dashcore::Network;
 
@@ -123,7 +123,7 @@ fn run() -> Result<(), String> {
         args.identity_index
     );
     println!(
-        "asset-lock key (slot {ASSET_LOCK_SLOT}): {}",
+        "asset-lock key (child {ASSET_LOCK_CHILD}): {}",
         derived.asset_lock.path
     );
     println!(

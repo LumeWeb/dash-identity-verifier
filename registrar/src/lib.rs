@@ -167,12 +167,12 @@ pub struct DerivedKey {
 #[derive(Debug)]
 pub struct SeedDerived {
     pub network: Network,
-    /// Asset-lock key at reserved path child 3, so the faucet-funding material
-    /// is seed-deterministic and its position never moves.
+    /// Asset-lock key at path child 4, past the contiguous identity-key range,
+    /// so seed-scanning wallet clients never derive funding material.
     pub asset_lock: DerivedKey,
-    /// Env slots 0..=3 from IDENTITY_KEY_SHAPES; slots below the reservation
-    /// derive at the matching child, slot 3 (HIGH login) derives at child 4 so
-    /// child 3 stays the asset lock.
+    /// Env slots 0..=3 from IDENTITY_KEY_SHAPES, derived at the matching path
+    /// children 0..=3: wallet clients derive registration keys contiguously,
+    /// so child and slot stay 1:1 for every shape.
     pub identity_keys: Vec<DerivedKey>,
 }
 
@@ -191,10 +191,10 @@ pub const IDENTITY_KEY_SHAPES: [(u32, &str, &str); 4] = [
     (3, "AUTHENTICATION", "HIGH"),
 ];
 
-/// Asset-lock key slot: reserved identity-path child (3) for the funding key,
-/// collision-free with wallet-derived keys. Identity slots at or above it derive
-/// one child higher so this position never moves.
-pub const ASSET_LOCK_SLOT: u32 = 3;
+/// Path child of the asset-lock key: one past the contiguous identity-key
+/// range so seed-scanning wallet clients never derive it. Pre-HIGH-slot
+/// registrations derived it at child 3; their material no longer re-derives.
+pub const ASSET_LOCK_CHILD: u32 = 4;
 
 /// Derive registration material from a BIP-39 mnemonic (a Dash wallet seed).
 ///
@@ -247,21 +247,16 @@ pub fn derive_from_seed(
         })
     };
 
-    // Identity keys derive at their shape slot's child, shifted one above the
-    // asset-lock reservation so child 3 keeps its meaning for existing material.
+    // Wallet clients derive registration keys at contiguous children 0..key_count,
+    // so each shape derives at its slot's child and the asset lock sits past them.
     let mut identity_keys = Vec::with_capacity(IDENTITY_KEY_SHAPES.len());
     for &(slot, _purpose, _level) in IDENTITY_KEY_SHAPES.iter() {
-        let child = if slot < ASSET_LOCK_SLOT {
-            slot
-        } else {
-            slot + 1
-        };
-        identity_keys.push(derive_at(child, slot)?);
+        identity_keys.push(derive_at(slot, slot)?);
     }
 
     Ok(SeedDerived {
         network,
-        asset_lock: derive_at(ASSET_LOCK_SLOT, ASSET_LOCK_SLOT)?,
+        asset_lock: derive_at(ASSET_LOCK_CHILD, ASSET_LOCK_CHILD)?,
         identity_keys,
     })
 }
@@ -320,23 +315,26 @@ mod tests {
     }
 
     #[test]
-    fn identity_slots_keep_paths_and_add_the_high_login_key() {
+    fn identity_keys_derive_contiguously_asset_lock_past_the_range() {
         let d = derive_from_seed(TEST_PHRASE, "", Network::Testnet, 0).expect("derive");
         assert_eq!(d.identity_keys.len(), IDENTITY_KEY_SHAPES.len());
-        // Slots below the asset-lock reservation keep their historical children.
+        // Wallet clients scan children 0..key_count, so every slot must derive at
+        // its own child; a gap would hide later keys from seed-based wallets.
         for (i, key) in d.identity_keys.iter().enumerate() {
             assert_eq!(key.slot, IDENTITY_KEY_SHAPES[i].0);
-            if key.slot < ASSET_LOCK_SLOT {
-                assert!(key.path.ends_with(&format!("{}'", key.slot)));
-            }
+            let expected = format!("{}'", key.slot);
+            assert!(
+                key.path.ends_with(&expected),
+                "slot {} path {}",
+                key.slot,
+                key.path
+            );
         }
-        // The HIGH login key takes env slot 3 but derives one child above the
-        // asset-lock reservation, so child 3 stays the funding key's position.
-        let high = d.identity_keys.last().expect("HIGH login key");
-        assert_eq!(high.slot, 3);
-        assert!(high.path.ends_with("4'"), "login key path {}", high.path);
+        // The asset lock sits one child past the identity range so scans never
+        // collide with funding material. Slots 0-2 keep their historical paths.
+        let asset_expected = format!("{}'", ASSET_LOCK_CHILD);
         assert!(
-            d.asset_lock.path.ends_with("3'"),
+            d.asset_lock.path.ends_with(&asset_expected),
             "asset lock path {}",
             d.asset_lock.path
         );
