@@ -180,6 +180,29 @@ DASH_SEED="<12-word phrase>" cargo run --manifest-path registrar/Cargo.toml --bi
 A pre-seeded `keys.env` in the work dir is picked up by `scripts/e2e-testnet.sh` (it then funds
 and registers from the derived keys); `--keys FILE` reuses an already-registered identity.
 
+## Testnet operations
+
+Operational notes from live testnet runs:
+
+- **Commit liveness.** Sample `https://api.testnet.pe.dashhq.org/status` → `api.block.height`,
+  twice ~60 s apart. An idle network can sit still for ~3 minutes, so one flat sample proves
+  nothing. Do not use heights from `quorums.testnet.networks.dash.org/quorums`: those are quorum
+  formation heights that move only every ~24 core blocks (~1 h). Height advancing while puts
+  expire points at a put-specific server-side issue; height frozen for minutes on the dashhq
+  endpoint is a commit stall.
+- **Proof freshness.** Instant proofs verify for hours, not days (one observed pair: funded
+  19:43 UTC, rejected as stale at 00:31 UTC). Fund and register back-to-back; never reuse a proof
+  file from an earlier session. Chain proofs are permanent.
+- **Unconfirmed puts.** After a deadline expiry the SDK may report `state transition outcome is
+  unconfirmed`. Resubmission is duplicate-safe: the identity id derives deterministically from the
+  asset-lock input, so it cannot create a second identity. Check whether the identity already
+  exists before retrying, and never blind-retry the same key set: every re-fund burns faucet
+  credit.
+- **Faucet budget.** The cap is 3 requests/hour per IP with ~25 s of proof-of-work per attempt,
+  so each retry cycle is a budget decision.
+- **Health checks.** `/healthz` proves the verifier process is up but not Platform reachability;
+  confirm reads with `/v1/identities/<known-id>` (see Endpoints above).
+
 ## Docker
 
 CI publishes `ghcr.io/lumeweb/dash-identity-verifier`: pushes to `develop` get `latest` plus an
