@@ -167,10 +167,12 @@ pub struct DerivedKey {
 #[derive(Debug)]
 pub struct SeedDerived {
     pub network: Network,
-    /// Identity-path slot 3 — reserved for the asset-lock key so the
-    /// faucet-funding material is seed-deterministic too.
+    /// Asset-lock key at path child 4, past the contiguous identity-key range,
+    /// so seed-scanning wallet clients never derive funding material.
     pub asset_lock: DerivedKey,
-    /// Slots 0..=2 — the three identity registration keys.
+    /// Env slots 0..=3 from IDENTITY_KEY_SHAPES, derived at the matching path
+    /// children 0..=3: wallet clients derive registration keys contiguously,
+    /// so child and slot stay 1:1 for every shape.
     pub identity_keys: Vec<DerivedKey>,
 }
 
@@ -179,20 +181,20 @@ pub struct SeedDerived {
 /// identities register with).
 const KEY_TYPE_SLOT_SECP256K1: u32 = 0;
 
-/// The three identity-registration key shapes, matching what wallet clients
-/// derive for a new identity and what `gen-keys` emits: AUTHENTICATION+MASTER
-/// (identity maintenance), AUTHENTICATION+CRITICAL (the only shape DPP accepts
-/// for a contract-create signature), and TRANSFER+CRITICAL (DPP allows only
-/// CRITICAL for the TRANSFER purpose).
-pub const IDENTITY_KEY_SHAPES: [(u32, &str, &str); 3] = [
+/// Identity key shapes both generators emit, in env-slot order: MASTER auth
+/// (maintenance), CRITICAL auth (contract-create), TRANSFER CRITICAL (funds),
+/// and HIGH auth (portal login). Slot ids stay contiguous from 0.
+pub const IDENTITY_KEY_SHAPES: [(u32, &str, &str); 4] = [
     (0, "AUTHENTICATION", "MASTER"),
     (1, "AUTHENTICATION", "CRITICAL"),
     (2, "TRANSFER", "CRITICAL"),
+    (3, "AUTHENTICATION", "HIGH"),
 ];
 
-/// Asset-lock key slot. Wallets do not scan this slot when discovering
-/// identities, so it stays collision-free with wallet-derived keys.
-pub const ASSET_LOCK_SLOT: u32 = 3;
+/// Path child of the asset-lock key: one past the contiguous identity-key
+/// range so seed-scanning wallet clients never derive it. Pre-HIGH-slot
+/// registrations derived it at child 3; their material no longer re-derives.
+pub const ASSET_LOCK_CHILD: u32 = 4;
 
 /// Derive registration material from a BIP-39 mnemonic (a Dash wallet seed).
 ///
@@ -219,15 +221,15 @@ pub fn derive_from_seed(
         _ => IDENTITY_AUTHENTICATION_PATH_TESTNET.into(),
     };
 
-    let mut identity_keys = Vec::with_capacity(IDENTITY_KEY_SHAPES.len());
-    let mut asset_lock: Option<DerivedKey> = None;
-    for slot in 0..=ASSET_LOCK_SLOT {
+    // Derive one key at a hardened child below the identity-index node.
+    let derive_at = |child: u32, slot: u32| -> Result<DerivedKey, String> {
         let path = base.extend([
             ChildNumber::from_hardened_idx(KEY_TYPE_SLOT_SECP256K1)
                 .map_err(|e| format!("key-type child: {e}"))?,
             ChildNumber::from_hardened_idx(identity_index)
                 .map_err(|e| format!("identity-index child ({identity_index}): {e}"))?,
-            ChildNumber::from_hardened_idx(slot).map_err(|e| format!("key child ({slot}): {e}"))?,
+            ChildNumber::from_hardened_idx(child)
+                .map_err(|e| format!("key child ({child}): {e}"))?,
         ]);
         // The extended key zeroizes its secret on drop; copy what we need now.
         let ext = master
@@ -236,23 +238,25 @@ pub fn derive_from_seed(
         let secret: [u8; 32] = *ext.private_key.to_bytes();
         let key = PrivateKey::from_byte_array(&secret, network)
             .map_err(|e| format!("slot {slot}: private key encoding: {e}"))?;
-        let derived = DerivedKey {
+        Ok(DerivedKey {
             slot,
             path: path.to_string(),
             secret,
             public_hex: compressed_pub_hex(&secret)?,
             wif: key.to_wif(),
-        };
-        if slot == ASSET_LOCK_SLOT {
-            asset_lock = Some(derived);
-        } else {
-            identity_keys.push(derived);
-        }
+        })
+    };
+
+    // Wallet clients derive registration keys at contiguous children 0..key_count,
+    // so each shape derives at its slot's child and the asset lock sits past them.
+    let mut identity_keys = Vec::with_capacity(IDENTITY_KEY_SHAPES.len());
+    for &(slot, _purpose, _level) in IDENTITY_KEY_SHAPES.iter() {
+        identity_keys.push(derive_at(slot, slot)?);
     }
 
     Ok(SeedDerived {
         network,
-        asset_lock: asset_lock.expect("slot 3 always produces the asset-lock key"),
+        asset_lock: derive_at(ASSET_LOCK_CHILD, ASSET_LOCK_CHILD)?,
         identity_keys,
     })
 }
@@ -308,6 +312,78 @@ mod tests {
             assert_eq!(compressed_pub_hex(&k.secret).expect("pub"), k.public_hex);
             assert_eq!(k.public_hex.len(), 66); // compressed hex
         }
+    }
+
+    #[test]
+    fn identity_keys_derive_contiguously_asset_lock_past_the_range() {
+        let d = derive_from_seed(TEST_PHRASE, "", Network::Testnet, 0).expect("derive");
+        assert_eq!(d.identity_keys.len(), IDENTITY_KEY_SHAPES.len());
+        // Wallet clients scan children 0..key_count, so every slot must derive at
+        // its own child; a gap would hide later keys from seed-based wallets.
+        for (i, key) in d.identity_keys.iter().enumerate() {
+            assert_eq!(key.slot, IDENTITY_KEY_SHAPES[i].0);
+            let expected = format!("{}'", key.slot);
+            assert!(
+                key.path.ends_with(&expected),
+                "slot {} path {}",
+                key.slot,
+                key.path
+            );
+        }
+        // Scans must not collide with funding material, so pin the invariant
+        // directly rather than echoing the constant: the asset-lock child must
+        // exceed every identity slot and its path ends at the hard-coded 4'.
+        let max_identity_slot = IDENTITY_KEY_SHAPES
+            .iter()
+            .map(|s| s.0)
+            .max()
+            .expect("shapes");
+        assert!(
+            ASSET_LOCK_CHILD > max_identity_slot,
+            "asset-lock child {ASSET_LOCK_CHILD} collides with identity slots 0..={max_identity_slot}"
+        );
+        assert!(
+            d.asset_lock.path.ends_with("4'"),
+            "asset lock path {}",
+            d.asset_lock.path
+        );
+    }
+
+    #[test]
+    fn generated_env_layout_scans_contiguously() {
+        // register-identity reads IDENTITY_KEY_{id}_* in order until a slot is
+        // missing, so the emitted layout must stay contiguous from 0. This test
+        // writes the same lines derive-keys emits and scans them back.
+        let d = derive_from_seed(TEST_PHRASE, "", Network::Testnet, 0).expect("derive");
+        let dir = std::env::temp_dir().join(format!("dash-registrar-scan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("tmpdir");
+        let path = dir.join("keys.env");
+        let mut lines = vec!["NETWORK=testnet".to_string()];
+        for (i, key) in d.identity_keys.iter().enumerate() {
+            let (slot, purpose, level) = IDENTITY_KEY_SHAPES[i];
+            lines.push(format!("IDENTITY_KEY_{slot}_ID={slot}"));
+            lines.push(format!("IDENTITY_KEY_{slot}_PURPOSE={purpose}"));
+            lines.push(format!("IDENTITY_KEY_{slot}_SECURITY_LEVEL={level}"));
+            lines.push(format!(
+                "IDENTITY_KEY_{slot}_PUBLIC_KEY_HEX={}",
+                key.public_hex
+            ));
+            lines.push(format!(
+                "IDENTITY_KEY_{slot}_PRIVATE_KEY_HEX={}",
+                hex::encode(key.secret)
+            ));
+        }
+        write_env_file(path.to_str().unwrap(), &lines).expect("write");
+        let env = parse_env_file(path.to_str().unwrap()).expect("parse");
+        let mut found = 0u32;
+        loop {
+            if !env.contains_key(&format!("IDENTITY_KEY_{found}_PUBLIC_KEY_HEX")) {
+                break;
+            }
+            found += 1;
+        }
+        assert_eq!(found as usize, d.identity_keys.len());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
