@@ -330,11 +330,20 @@ mod tests {
                 key.path
             );
         }
-        // The asset lock sits one child past the identity range so scans never
-        // collide with funding material. Slots 0-2 keep their historical paths.
-        let asset_expected = format!("{}'", ASSET_LOCK_CHILD);
+        // Scans must not collide with funding material, so pin the invariant
+        // directly rather than echoing the constant: the asset-lock child must
+        // exceed every identity slot and its path ends at the hard-coded 4'.
+        let max_identity_slot = IDENTITY_KEY_SHAPES
+            .iter()
+            .map(|s| s.0)
+            .max()
+            .expect("shapes");
         assert!(
-            d.asset_lock.path.ends_with(&asset_expected),
+            ASSET_LOCK_CHILD > max_identity_slot,
+            "asset-lock child {ASSET_LOCK_CHILD} collides with identity slots 0..={max_identity_slot}"
+        );
+        assert!(
+            d.asset_lock.path.ends_with("4'"),
             "asset lock path {}",
             d.asset_lock.path
         );
