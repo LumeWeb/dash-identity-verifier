@@ -1,7 +1,7 @@
 //! Registers a Platform identity funded by an asset lock.
 //!
 //! Faucet `instant` proofs stop verifying once their signing quorum rotates —
-//! typically within days. `--proof-kind chain` builds a permanent proof from
+//! typically within hours, not days. `--proof-kind chain` builds a permanent proof from
 //! the mined, chain-locked funding tx instead (including --txid sources).
 //!
 //! The identity's `id` field is a placeholder: the platform derives the real id
@@ -56,15 +56,16 @@ struct Args {
     #[arg(short, long)]
     keys: String,
 
-    /// Asset-lock proof kind: "instant" uses the faucet's InstantSend
-    /// signature (expires as signing quorums rotate); "chain" builds a
-    /// permanent proof from the mined, chain-locked funding transaction.
+    /// Asset-lock proof kind: "instant" uses the faucet's InstantSend signature
+    /// (good for hours, not days: fund and register back-to-back); "chain"
+    /// builds a permanent proof from the mined, chain-locked funding transaction.
     #[arg(long, value_enum, default_value = "instant")]
     proof_kind: ProofKind,
 
     /// File containing the faucet response JSON (or the raw proof hex).
     /// Required for instant proofs; for chain proofs it names the funding tx
-    /// unless --txid is given.
+    /// unless --txid is given. Instant proof files go stale within hours:
+    /// never reuse one from an earlier session.
     #[arg(short, long)]
     proof_file: Option<String>,
 
@@ -281,6 +282,21 @@ async fn chain_proof_from_tx(
     ))
 }
 
+/// The SDK's unconfirmed error says "reconcile" without saying how; append the
+/// existence check, since blind re-funding is the costly testnet mistake.
+fn registration_error_message(err: &str) -> String {
+    let msg = format!("identity registration failed: {err}");
+    if msg.contains("unconfirmed") {
+        format!(
+            "{msg}; check whether the identity already exists before retrying: \
+             the id derives deterministically from the asset-lock input, so \
+             resubmitting cannot create a second identity"
+        )
+    } else {
+        msg
+    }
+}
+
 async fn run() -> Result<(), String> {
     let args = Args::parse();
     let network = dash_registrar::parse_network(&args.network)?;
@@ -420,7 +436,7 @@ async fn run() -> Result<(), String> {
             .await
         }
     }
-    .map_err(|e| format!("identity registration failed: {e}"))?;
+    .map_err(|e| registration_error_message(&e.to_string()))?;
 
     let (id_hex, id_base58, balance) = match &registered {
         Identity::V0(v0) => (
@@ -462,5 +478,27 @@ async fn main() -> std::process::ExitCode {
             eprintln!("Error: {e}");
             std::process::ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::registration_error_message;
+
+    #[test]
+    fn unconfirmed_failure_points_at_existence_check() {
+        let msg = registration_error_message(
+            "state transition outcome is unconfirmed: reconcile the original operation",
+        );
+        assert!(msg.contains("identity registration failed:"));
+        assert!(msg.contains("check whether the identity already exists before retrying"));
+    }
+
+    #[test]
+    fn other_failures_stay_verbatim() {
+        assert_eq!(
+            registration_error_message("boom"),
+            "identity registration failed: boom"
+        );
     }
 }
