@@ -2,13 +2,15 @@
 //! For keys derived from a real wallet seed, see `derive-keys`.
 //!
 //! Produces one asset-lock key (the faucet locks tDASH to its public key; we hold
-//! the WIF) and three identity keys, and writes a mode-600 env file. Private
+//! the WIF) and four identity keys, and writes a mode-600 env file. Private
 //! material is never printed — only the asset-lock public key goes to stdout.
 //!
 //! Key shapes follow DPP rules:
 //! - identity maintenance needs at least one MASTER key;
 //! - contract-create signatures require AUTHENTICATION + CRITICAL;
 //! - TRANSFER-purpose keys must be CRITICAL.
+//! - AUTHENTICATION + HIGH is the login shape portal policy accepts (it refuses
+//!   MASTER/CRITICAL auth keys at login).
 
 use clap::Parser;
 use dash_registrar::{
@@ -81,6 +83,7 @@ fn main() -> Result<(), String> {
     // contract-create signature.
     // Key 2: TRANSFER + CRITICAL (DPP rule: TRANSFER purpose allows only
     // CRITICAL) so funds can move off this identity later.
+    // Key 3: AUTHENTICATION + HIGH — the login shape portal policy requires.
     let mut lines = vec![
         format!("NETWORK={network}"),
         format!("ASSET_LOCK_PRIVATE_KEY_WIF={asset_lock_wif}"),

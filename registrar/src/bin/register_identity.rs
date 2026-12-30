@@ -501,4 +501,17 @@ mod tests {
             "identity registration failed: boom"
         );
     }
+
+    #[test]
+    fn every_generated_key_shape_parses_as_platform_attributes() {
+        // The env slots register-identity scans must all be shapes the Platform
+        // parsers accept, including the HIGH login slot (slot 3).
+        for &(slot, purpose, level) in dash_registrar::IDENTITY_KEY_SHAPES.iter() {
+            assert!(super::parse_purpose(purpose).is_ok(), "slot {slot} purpose");
+            assert!(
+                super::parse_security_level(level).is_ok(),
+                "slot {slot} level"
+            );
+        }
+    }
 }

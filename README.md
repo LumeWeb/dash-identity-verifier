@@ -180,6 +180,21 @@ DASH_SEED="<12-word phrase>" cargo run --manifest-path registrar/Cargo.toml --bi
 A pre-seeded `keys.env` in the work dir is picked up by `scripts/e2e-testnet.sh` (it then funds
 and registers from the derived keys); `--keys FILE` reuses an already-registered identity.
 
+Both generators emit four identity key shapes, because the login policy and contract
+signing require different security levels:
+
+| Env slot | Purpose | Security level | Used for |
+| --- | --- | --- | --- |
+| 0 | AUTHENTICATION | MASTER | Identity maintenance (adding/disabling keys) |
+| 1 | AUTHENTICATION | CRITICAL | Contract-create signatures (the only shape DPP accepts) |
+| 2 | TRANSFER | CRITICAL | Moving funds off the identity |
+| 3 | AUTHENTICATION | HIGH | Portal login: refuses MASTER/CRITICAL auth keys, requires HIGH |
+
+The asset-lock key stays separate from these slots (`ASSET_LOCK_*` in the env file, derivation
+path child 3, a reserved position existing derived material depends on). The HIGH login key
+derives at path child 4. One `keys.env` therefore satisfies both the portal login rule and
+DPP's contract-signing rule.
+
 ## Testnet operations
 
 Operational notes from live testnet runs:
