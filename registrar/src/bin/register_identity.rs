@@ -8,7 +8,7 @@
 //! from the asset-lock input addresses (platform issue #3095), so whatever value
 //! we put there is discarded.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Write;
 use std::num::NonZeroUsize;
@@ -117,6 +117,89 @@ fn parse_security_level(s: &str) -> Result<SecurityLevel, String> {
         "MEDIUM" => Ok(SecurityLevel::MEDIUM),
         other => Err(format!("unknown security level '{other}'")),
     }
+}
+
+/// Slot index encoded in an IDENTITY_KEY_{id}_{field} env key, if any.
+fn slot_id_from_key(key: &str) -> Option<u32> {
+    let rest = key.strip_prefix("IDENTITY_KEY_")?;
+    let (id, _) = rest.split_once('_')?;
+    id.parse().ok()
+}
+
+/// Collected registration material: keys by id plus signing pairs per slot.
+type IdentityKeys = (
+    BTreeMap<u32, IdentityPublicKey>,
+    Vec<(IdentityPublicKey, [u8; 32])>,
+);
+
+/// Collect identity keys, requiring contiguous slots from 0 and all four fields
+/// per slot. Stopping at the first incomplete slot would silently register fewer
+/// keys than the file contains.
+fn collect_identity_keys(env: &HashMap<String, String>) -> Result<IdentityKeys, String> {
+    let mut ids: Vec<u32> = env.keys().filter_map(|key| slot_id_from_key(key)).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return Err("keys.env has no IDENTITY_KEY_* entries".to_string());
+    }
+    // Sorted positions must equal slot indices, so a gap names its first hole.
+    for (position, &id) in ids.iter().enumerate() {
+        if id as usize != position {
+            return Err(format!(
+                "keys.env: identity key slot {position} is missing; \
+                 identity key slots must be contiguous from 0"
+            ));
+        }
+    }
+
+    const REQUIRED: [&str; 4] = [
+        "PUBLIC_KEY_HEX",
+        "PRIVATE_KEY_HEX",
+        "PURPOSE",
+        "SECURITY_LEVEL",
+    ];
+    let mut public_keys: BTreeMap<u32, IdentityPublicKey> = BTreeMap::new();
+    let mut sign_material: Vec<(IdentityPublicKey, [u8; 32])> = Vec::new();
+    for &id in ids.iter() {
+        let pfx = format!("IDENTITY_KEY_{id}_");
+        let get = |suffix: &str| env.get(&format!("{pfx}{suffix}")).cloned();
+        let present: BTreeMap<&str, String> = REQUIRED
+            .iter()
+            .filter_map(|&suffix| get(suffix).map(|v| (suffix, v)))
+            .collect();
+        let mut missing: Vec<String> = Vec::new();
+        for suffix in REQUIRED {
+            if !present.contains_key(suffix) {
+                missing.push(format!("{pfx}{suffix}"));
+            }
+        }
+        if !missing.is_empty() {
+            return Err(format!(
+                "keys.env: identity key slot {id} is incomplete (missing {}); \
+                 identity key slots must be contiguous from 0",
+                missing.join(", ")
+            ));
+        }
+        let pubkey_bytes = hex::decode(&present["PUBLIC_KEY_HEX"])
+            .map_err(|e| format!("key {id} pub hex: {e}"))?;
+        let priv_bytes: [u8; 32] = hex::decode(&present["PRIVATE_KEY_HEX"])
+            .map_err(|e| format!("key {id} priv hex: {e}"))?
+            .try_into()
+            .map_err(|_| format!("key {id} private hex must be exactly 32 bytes"))?;
+        let pk = IdentityPublicKey::V0(IdentityPublicKeyV0 {
+            id,
+            purpose: parse_purpose(&present["PURPOSE"])?,
+            security_level: parse_security_level(&present["SECURITY_LEVEL"])?,
+            contract_bounds: None,
+            key_type: KeyType::ECDSA_SECP256K1,
+            read_only: false,
+            disabled_at: None,
+            data: BinaryData::from(pubkey_bytes),
+        });
+        sign_material.push((pk.clone(), priv_bytes));
+        public_keys.insert(id, pk);
+    }
+    Ok((public_keys, sign_material))
 }
 
 fn build_sdk(args: &Args, network: Network) -> Result<Sdk, String> {
@@ -344,42 +427,7 @@ async fn run() -> Result<(), String> {
         PrivateKey::from_wif(asset_lock_wif).map_err(|e| format!("asset lock WIF: {e}"))?;
 
     // --- identity ------------------------------------------------------------
-    let mut public_keys: BTreeMap<u32, IdentityPublicKey> = BTreeMap::new();
-    let mut sign_material: Vec<(IdentityPublicKey, [u8; 32])> = Vec::new();
-    let mut id = 0u32;
-    loop {
-        let pfx = format!("IDENTITY_KEY_{id}_");
-        let get = |suffix: &str| env.get(&format!("{pfx}{suffix}")).cloned();
-        let (Some(pub_hex), Some(priv_hex), Some(purpose), Some(level)) = (
-            get("PUBLIC_KEY_HEX"),
-            get("PRIVATE_KEY_HEX"),
-            get("PURPOSE"),
-            get("SECURITY_LEVEL"),
-        ) else {
-            break;
-        };
-        let pubkey_bytes = hex::decode(pub_hex).map_err(|e| format!("key {id} pub hex: {e}"))?;
-        let priv_bytes: [u8; 32] = hex::decode(priv_hex)
-            .map_err(|e| format!("key {id} priv hex: {e}"))?
-            .try_into()
-            .map_err(|_| format!("key {id} private hex must be exactly 32 bytes"))?;
-        let pk = IdentityPublicKey::V0(IdentityPublicKeyV0 {
-            id,
-            purpose: parse_purpose(&purpose)?,
-            security_level: parse_security_level(&level)?,
-            contract_bounds: None,
-            key_type: KeyType::ECDSA_SECP256K1,
-            read_only: false,
-            disabled_at: None,
-            data: BinaryData::from(pubkey_bytes),
-        });
-        sign_material.push((pk.clone(), priv_bytes));
-        public_keys.insert(id, pk);
-        id += 1;
-    }
-    if public_keys.is_empty() {
-        return Err("keys.env has no IDENTITY_KEY_* entries".to_string());
-    }
+    let (public_keys, sign_material) = collect_identity_keys(&env)?;
 
     // Placeholder id — the platform derives the real one from the asset-lock
     // input addresses (issue #3095), so this value is discarded.
@@ -483,6 +531,8 @@ async fn main() -> std::process::ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::registration_error_message;
 
     #[test]
@@ -513,5 +563,76 @@ mod tests {
                 "slot {slot} level"
             );
         }
+    }
+
+    fn env_with(slots: &[(u32, &str, &str)]) -> HashMap<String, String> {
+        let mut env = HashMap::new();
+        for &(id, purpose, level) in slots {
+            let pfx = format!("IDENTITY_KEY_{id}_");
+            env.insert(
+                format!("{pfx}PUBLIC_KEY_HEX"),
+                format!("02{}", "ab".repeat(32)),
+            );
+            env.insert(format!("{pfx}PRIVATE_KEY_HEX"), "cd".repeat(32));
+            env.insert(format!("{pfx}PURPOSE"), purpose.to_string());
+            env.insert(format!("{pfx}SECURITY_LEVEL"), level.to_string());
+        }
+        env
+    }
+
+    #[test]
+    fn complete_slots_collect_in_order_with_generator_shapes() {
+        let slots: Vec<(u32, &str, &str)> = dash_registrar::IDENTITY_KEY_SHAPES
+            .iter()
+            .map(|&(slot, purpose, level)| (slot, purpose, level))
+            .collect();
+        let (public_keys, sign_material) =
+            super::collect_identity_keys(&env_with(&slots)).expect("collect");
+        assert_eq!(public_keys.len(), 4);
+        assert_eq!(sign_material.len(), 4);
+        assert_eq!(
+            public_keys.keys().copied().collect::<Vec<_>>(),
+            vec![0, 1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn incomplete_middle_slot_names_slot_and_missing_field() {
+        let mut env = env_with(&[
+            (0, "AUTHENTICATION", "MASTER"),
+            (1, "AUTHENTICATION", "CRITICAL"),
+            (2, "TRANSFER", "CRITICAL"),
+        ]);
+        // Simulate a partially edited file: slot 1 lost its private key.
+        env.remove("IDENTITY_KEY_1_PRIVATE_KEY_HEX");
+        let err = super::collect_identity_keys(&env).expect_err("incomplete slot must fail");
+        assert!(err.contains("slot 1"), "{err}");
+        assert!(err.contains("IDENTITY_KEY_1_PRIVATE_KEY_HEX"), "{err}");
+        assert!(err.contains("contiguous from 0"), "{err}");
+    }
+
+    #[test]
+    fn gap_after_complete_slot_fails_instead_of_truncating() {
+        let env = env_with(&[(0, "AUTHENTICATION", "MASTER"), (2, "TRANSFER", "CRITICAL")]);
+        let err = super::collect_identity_keys(&env).expect_err("gap must fail");
+        assert!(err.contains("slot 1"), "{err}");
+    }
+
+    #[test]
+    fn missing_slot_zero_states_contiguity_rule() {
+        let env = env_with(&[
+            (1, "AUTHENTICATION", "CRITICAL"),
+            (2, "TRANSFER", "CRITICAL"),
+        ]);
+        let err = super::collect_identity_keys(&env).expect_err("slot 0 missing must fail");
+        assert!(err.contains("slot 0"), "{err}");
+        assert!(err.contains("contiguous from 0"), "{err}");
+        assert!(!err.contains("no IDENTITY_KEY_* entries"), "{err}");
+    }
+
+    #[test]
+    fn env_without_identity_keys_keeps_no_entries_message() {
+        let err = super::collect_identity_keys(&HashMap::new()).expect_err("empty must fail");
+        assert_eq!(err, "keys.env has no IDENTITY_KEY_* entries");
     }
 }
